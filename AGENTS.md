@@ -12,4 +12,4 @@
    - `reframe360` owns 360° dual-lens sphere calibration and spherical reframing.
    - DaVinci Resolve owns editorial timelines, cuts, mixing, grading, and delivery.
 4. **No post-hoc corner smoothing.** Never apply Gaussian/low-pass blur across 2D corner tracks; preserve real camera gait and let the global 6-DoF IMU-plane solver enforce physical rigidity with zero lag.
-5. **Tracking upstream Blood quickly.** Run `blood toolchain install <ver>` and `blood toolchain use <ver> && blood pkg update && blood test && blood lint` when new `anomalyco/blood` releases land.
+5. **Two-tier upstream fast-follow.** Take clean, non-breaking Blood patch bumps as-you-go (at most once per day when `blood test --release && blood lint` stay green with no behaviour change). When upstream Blood or Bloodshot ships a new primitive or pipeline shift that overlaps with local code, never swap blindly: flag it and benchmark head-to-head on real footage before replacing a working implementation.

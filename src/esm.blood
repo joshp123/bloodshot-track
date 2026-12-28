@@ -304,32 +304,26 @@ pub struct Sl3TrackResult {
     pub tmpl: PlanarTemplate
 }
 
-/// Runs bidirectional multi-scale ESM-SL(3) tracking across `pyrs[0..N]` anchored at `ref_i`,
-/// using camera rotation priors `r_cam[0..N]` (camera-to-world) and intrinsics `k_mat`.
-pub fn track_esm_sl3(
+priv fn propagate_from_seed(
+    tmpl: PlanarTemplate,
     pyrs: [GrayPyramid],
     r_cam: [Mat3],
     k_mat: Mat3,
-    ref_i: u64,
-    q_ref: Quad,
-    target_w: u64,
-) -> Sl3TrackResult fails { Problem } {
+    ki: Mat3,
+    seed_i: u64,
+    h_seed: Mat3,
+    mut h_frames: Vec<Mat3>,
+    mut metrics: Vec<AlignMetrics>,
+    is_primary: bool,
+) {
     let n = pyrs.len()
-    if ref_i >= n { fail problem("ref_i ($ref_i) >= frame count ($n)") }
-    let ki = k_mat.inv()
-    let tmpl = PlanarTemplate.build(pyrs[ref_i], q_ref, target_w)?
-    let h_frames: Vec<Mat3> = [Mat3.identity() for _ in 0..n]
-    let metrics: Vec<AlignMetrics> = [AlignMetrics { inlier_share: 0.0, ncc: 0.0, mad: 99.0, vis_share: 0.0, ok: false } for _ in 0..n]
-    h_frames[ref_i] = tmpl.h_ref
-    metrics[ref_i] = AlignMetrics { inlier_share: 1.0, ncc: 1.0, mad: 0.0, vis_share: 1.0, ok: true }
-
     let dirs: [i64; 2] = [1, -1]
     for d_idx in 0..2u64 {
         let dir = dirs[d_idx]
-        let h_prev = tmpl.h_ref
+        let h_prev = h_seed
         let h_prev2: Option<Mat3> = .None
         let lost = 0u64
-        let i_signed = ref_i.to_i64() + dir
+        let i_signed = seed_i.to_i64() + dir
         while i_signed >= 0 && i_signed < n.to_i64() {
             let i = i_signed.to_u64()
             let prv = (i_signed - dir).to_u64()
@@ -347,7 +341,6 @@ pub fn track_esm_sl3(
             h_pred = h_pred.normalize_h()
             let (h_opt, met) = tmpl.align(pyrs[i], h_pred)
             if met.ok {
-                // Close any occluded gap from the far side too!
                 if lost > 0 {
                     let hb = h_opt
                     for kb in 1..=lost {
@@ -357,7 +350,7 @@ pub fn track_esm_sl3(
                         let jp = (js + dir).to_u64()
                         let hpb = k_mat.mul(r_cam[j].transpose()).mul(r_cam[jp]).mul(ki).mul(hb).normalize_h()
                         let (hob, mb) = tmpl.align(pyrs[j], hpb)
-                        if mb.ok && mb.ncc > metrics[j].ncc {
+                        if mb.ok && (!metrics[j].ok || mb.ncc > metrics[j].ncc) {
                             h_frames[j] = hob
                             metrics[j] = mb
                             hb = hob
@@ -366,21 +359,101 @@ pub fn track_esm_sl3(
                         }
                     }
                 }
-                h_frames[i] = h_opt
-                metrics[i] = met
+                let better = !metrics[i].ok || met.ncc > metrics[i].ncc
+                if is_primary || better {
+                    h_frames[i] = h_opt
+                    metrics[i] = met
+                } else if !is_primary && metrics[i].ok && met.ncc <= metrics[i].ncc {
+                    // Secondary seed rejoined an already stronger primary track
+                    break
+                }
                 h_prev2 = if lost == 0 { .Some(h_prev) } else { .None }
                 h_prev = h_opt
                 lost = 0
             } else {
-                h_frames[i] = h_pred
-                metrics[i] = met
+                if is_primary && !metrics[i].ok {
+                    h_frames[i] = h_pred
+                    metrics[i] = met
+                }
                 h_prev2 = .None
                 h_prev = h_pred
                 lost += 1
+                if !is_primary && lost > 8 { break }
             }
             i_signed += dir
         }
     }
+}
+
+/// Runs multi-seed bidirectional ESM-SL(3) tracking across `pyrs[0..N]`.
+/// Picks the largest-area sighting as the canonical template anchor and uses any additional
+/// sightings to re-acquire across full occlusions or pan-outs. Returns `(result, primary_ref_i)`.
+pub fn track_esm_sl3_multi(
+    pyrs: [GrayPyramid],
+    r_cam: [Mat3],
+    k_mat: Mat3,
+    from_frame: u64,
+    seeds: [SeedSighting],
+    target_w: u64,
+) -> (Sl3TrackResult, u64) fails { Problem } {
+    let n = pyrs.len()
+    if seeds.is_empty() { fail problem("at least one seed sighting is required") }
+    let best_s = 0u64
+    let best_area = -1.0
+    for si in 0..seeds.len() {
+        let s = seeds[si]
+        if s.frame < from_frame || s.frame >= from_frame + n {
+            fail problem("seed frame ${s.frame} outside [${from_frame}..${from_frame + n - 1}]")
+        }
+        let (sw, sh) = s.quad.size()
+        let area = sw * sh
+        if area > best_area {
+            best_area = area
+            best_s = si
+        }
+    }
+    let ref_i = seeds[best_s].frame - from_frame
+    let q_ref = seeds[best_s].quad
+    let ki = k_mat.inv()
+    let tmpl = PlanarTemplate.build(pyrs[ref_i], q_ref, target_w)?
+    let h_frames: Vec<Mat3> = [Mat3.identity() for _ in 0..n]
+    let metrics: Vec<AlignMetrics> = [AlignMetrics { inlier_share: 0.0, ncc: 0.0, mad: 99.0, vis_share: 0.0, ok: false } for _ in 0..n]
+    h_frames[ref_i] = tmpl.h_ref
+    metrics[ref_i] = AlignMetrics { inlier_share: 1.0, ncc: 1.0, mad: 0.0, vis_share: 1.0, ok: true }
+
+    propagate_from_seed(tmpl, pyrs, r_cam, k_mat, ki, ref_i, tmpl.h_ref, mut h_frames, mut metrics, true)
+
+    let t_norm_inv = tmpl.t_norm.inv()
+    for si in 0..seeds.len() {
+        if si == best_s { continue }
+        let s = seeds[si]
+        let s_i = s.frame - from_frame
+        if homography_4pt(tmpl.box_corners, s.quad) is .Some(h_px) {
+            let h_init = h_px.mul(t_norm_inv).normalize_h()
+            let (h_opt, met) = tmpl.align(pyrs[s_i], h_init)
+            if met.ok && (!metrics[s_i].ok || met.ncc > metrics[s_i].ncc + 0.02) {
+                h_frames[s_i] = h_opt
+                metrics[s_i] = met
+                propagate_from_seed(tmpl, pyrs, r_cam, k_mat, ki, s_i, h_opt, mut h_frames, mut metrics, false)
+            }
+        }
+    }
+
     let corners: Vec<Quad> = [tmpl.corners(h_frames[i]) for i in 0..n]
-    Sl3TrackResult { h_frames, corners, metrics, tmpl }
+    (Sl3TrackResult { h_frames, corners, metrics, tmpl }, ref_i)
+}
+
+/// Runs bidirectional multi-scale ESM-SL(3) tracking across `pyrs[0..N]` anchored at `ref_i`,
+/// using camera rotation priors `r_cam[0..N]` (camera-to-world) and intrinsics `k_mat`.
+pub fn track_esm_sl3(
+    pyrs: [GrayPyramid],
+    r_cam: [Mat3],
+    k_mat: Mat3,
+    ref_i: u64,
+    q_ref: Quad,
+    target_w: u64,
+) -> Sl3TrackResult fails { Problem } {
+    let seeds: Vec<SeedSighting> = [SeedSighting { frame: ref_i, quad: q_ref }]
+    let (res, _) = track_esm_sl3_multi(pyrs, r_cam, k_mat, 0, seeds.view_of(), target_w)?
+    res
 }

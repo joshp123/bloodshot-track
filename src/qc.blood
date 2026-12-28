@@ -318,3 +318,78 @@ test "synthetic 1080p/4K sub-pixel conformance under flicker, 2Hz gait bob, and 
     assert(med_slip < 0.15)
     assert(med_ba < 0.45)
 }
+
+test "multi-seed re-acquires cleanly across 100% full-frame blackout" {
+    let w = 960u64
+    let h = 540u64
+    let fx = 608.5
+    let cx = 480.0
+    let cy = 270.0
+    let k_mat = Mat3 { m: [fx, 0.0, cx, 0.0, fx, cy, 0.0, 0.0, 1.0] }
+    let n = 28u64
+    let tw = 200u64
+    let th = 100u64
+    let tex: Vec<f64> = [45.0 for _ in 0..tw * th]
+    for y in 0..th {
+        for x in 0..tw {
+            let b = x < 8 || x >= tw - 8 || y < 8 || y >= th - 8
+            let s = ((x / 14) + (y / 16)) % 2 == 0 && x >= 16 && x < tw - 16 && y >= 16 && y < th - 16
+            tex[y * tw + x] = if b { 230.0 } else if s { 190.0 } else { 50.0 }
+        }
+    }
+    let src_q = Quad {
+        c: [Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: (tw - 1).to_f64(), y: 0.0 }, Vec2 { x: (tw - 1).to_f64(), y: (th - 1).to_f64() }, Vec2 { x: 0.0, y: (th - 1).to_f64() }]
+    }
+    let x_base = [
+        Vec3 { x: -0.7, y: -0.35, z: 3.5 },
+        Vec3 { x:  0.7, y: -0.35, z: 3.5 },
+        Vec3 { x:  0.7, y:  0.35, z: 3.5 },
+        Vec3 { x: -0.7, y:  0.35, z: 3.5 },
+    ]
+    let pyrs: Vec<GrayPyramid> = []
+    let r_log: Vec<Mat3> = []
+    let q_gt: Vec<Quad> = []
+    for i in 0..n {
+        let ti = i.to_f64() * 0.02
+        let ci = Vec3 { x: 0.6 * ti, y: 0.0, z: 0.4 * ti }
+        let ri = spin(Vec3 { x: 0.0, y: 0.12 * ti, z: 0.0 })
+        r_log.push(ri)
+        let qc = [Vec2 { x: 0.0, y: 0.0 }; 4]
+        for k in 0..4u64 {
+            let pc = ri.transpose().apply(x_base[k].minus(ci))
+            qc[k] = Vec2 { x: fx * pc.x / pc.z + cx, y: fx * pc.y / pc.z + cy }
+        }
+        let qi = Quad { c: qc }
+        q_gt.push(qi)
+        let img: Vec<u8> = [30u8 for _ in 0..w * h]
+        // Frames 10..17 are 100% blacked out!
+        if i < 10 || i > 17 {
+            if homography_4pt(qi, src_q) is .Some(h_inv) {
+                for y in 0..h {
+                    let row = y * w
+                    for x in 0..w {
+                        let sp = h_inv.project(Vec2 { x: x.to_f64(), y: y.to_f64() })
+                        if sp.x >= 0.0 && sp.y >= 0.0 && sp.x < (tw - 1).to_f64() && sp.y < (th - 1).to_f64() {
+                            img[row + x] = tex[sp.y.floor().to_u64() * tw + sp.x.floor().to_u64()].to_u8()
+                        }
+                    }
+                }
+            }
+        }
+        pyrs.push(GrayPyramid.build(w, h, move img))
+    }
+    let seeds: Vec<SeedSighting> = [
+        SeedSighting { frame: 4, quad: q_gt[4] },
+        SeedSighting { frame: 23, quad: q_gt[23] },
+    ]
+    let res = try track_esm_sl3_multi(pyrs.view_of(), r_log.view_of(), k_mat, 0, seeds.view_of(), 200)
+    let (sl3, _) = match res {
+        .Ok(v) => v,
+        .Err(_) => { assert(false); return },
+    }
+    // Verify BOTH sides of the 100% blackout (frames 0..9 and 18..27) tracked cleanly!
+    assert(sl3.metrics[2].ok)
+    assert(sl3.metrics[25].ok)
+    let err_far = sl3.corners[25].c[0].minus(q_gt[25].c[0]).length()
+    assert(err_far < 0.5)
+}

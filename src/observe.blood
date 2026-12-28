@@ -1,0 +1,193 @@
+/// Pure-Blood `observe.jsonl` sighting reader and multi-seed anchor grouper.
+/// Consumes source-linked observation JSONL records (with `frame`, `surface_id`, `surface`,
+/// `quad_px` or `box_px`, and optional semantic metadata) and groups planar sightings per anchor.
+namespace bloodshot_track
+
+@derive(std.Json)
+pub struct ObserveRecord {
+    pub kind: str = ""
+    pub frame: Option<u64> = .None
+    pub box_px: Option<Vec<f64>> = .None
+    pub quad_px: Option<Vec<f64>> = .None
+    pub surface_id: Option<str> = .None
+    pub surface: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub original: Option<str> = .None
+    pub translation: Option<str> = .None
+    pub style: Option<str> = .None
+}
+
+@derive(Copy)
+pub struct SeedSighting {
+    pub frame: u64
+    pub quad: Quad
+}
+
+pub struct AnchorSeedGroup {
+    pub id: str
+    pub seeds: Vec<SeedSighting>
+    pub original: Option<str> = .None
+    pub translation: Option<str> = .None
+    pub style: Option<str> = .None
+}
+
+priv fn quad_from_record(rec: ObserveRecord) -> Option<Quad> {
+    if rec.quad_px is .Some(q) {
+        if q.len() == 8 {
+            return .Some(Quad {
+                c: [
+                    Vec2 { x: q[0], y: q[1] },
+                    Vec2 { x: q[2], y: q[3] },
+                    Vec2 { x: q[4], y: q[5] },
+                    Vec2 { x: q[6], y: q[7] },
+                ]
+            })
+        }
+    }
+    if rec.box_px is .Some(b) {
+        if b.len() == 4 && b[2] > b[0] && b[3] > b[1] {
+            return .Some(Quad {
+                c: [
+                    Vec2 { x: b[0], y: b[1] },
+                    Vec2 { x: b[2], y: b[1] },
+                    Vec2 { x: b[2], y: b[3] },
+                    Vec2 { x: b[0], y: b[3] },
+                ]
+            })
+        }
+    }
+    .None
+}
+
+priv fn id_allowed(id: str, filter_ids: [str]) -> bool {
+    if filter_ids.is_empty() { return true }
+    for f in filter_ids {
+        if f == id { return true }
+    }
+    false
+}
+
+/// Parses an `observe.jsonl` payload and groups planar sightings within `[from_frame..=to_frame]`
+/// by `surface_id`. Non-planar surfaces (`curved`, `hanging`, `moving`, etc.) are skipped unless
+/// explicitly listed in `filter_ids`.
+pub fn parse_observe_jsonl(
+    content: str,
+    from_frame: u64,
+    to_frame: u64,
+    filter_ids: [str],
+) -> Vec<AnchorSeedGroup> {
+    let groups: Vec<AnchorSeedGroup> = []
+    let line_no = 0u64
+    for raw_line in content.lines() {
+        line_no += 1
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let rec: ObserveRecord = std.json.decode(line) catch { std.json.Bad { .. } => continue }
+        let Some(frame) = rec.frame else { continue }
+        if frame < from_frame || frame > to_frame { continue }
+        let Some(quad) = quad_from_record(rec) else { continue }
+        let id = match rec.surface_id {
+            .Some(sid) => if sid.trim().is_empty() { "anchor_$line_no" } else { sid.trim().clone() },
+            .None => "anchor_$line_no",
+        }
+        if !id_allowed(id, filter_ids) { continue }
+        if filter_ids.is_empty() {
+            if rec.surface is .Some(surf) {
+                if !surf.is_empty() && surf != "plane" { continue }
+            }
+        }
+
+        let found_idx: Option<u64> = .None
+        for gi in 0..groups.len() {
+            if groups[gi].id == id {
+                found_idx = .Some(gi)
+                break
+            }
+        }
+        match found_idx {
+            .Some(gi) => {
+                groups[gi].seeds.push(SeedSighting { frame, quad })
+                if groups[gi].original is .None { groups[gi].original = rec.original }
+                if groups[gi].translation is .None { groups[gi].translation = rec.translation }
+                if groups[gi].style is .None { groups[gi].style = rec.style }
+            },
+            .None => {
+                groups.push(AnchorSeedGroup {
+                    id,
+                    seeds: [SeedSighting { frame, quad }],
+                    original: rec.original,
+                    translation: rec.translation,
+                    style: rec.style,
+                })
+            },
+        }
+    }
+    // Sort seeds within each group by frame index
+    for gi in 0..groups.len() {
+        let s = groups[gi].seeds.clone()
+        for i in 1..s.len() {
+            let key = s[i]
+            let j = i
+            while j > 0 && s[j - 1].frame > key.frame {
+                s[j] = s[j - 1]
+                j -= 1
+            }
+            s[j] = key
+        }
+        groups[gi].seeds = s
+    }
+    groups
+}
+
+/// Parses `--seeds "frame:x0,y0,x1,y1,x2,y2,x3,y3;frame2:..."` CLI flag into sorted `SeedSighting`s.
+pub fn parse_seeds_spec(spec: str) -> Vec<SeedSighting> fails { Problem } {
+    let out: Vec<SeedSighting> = []
+    for item in spec.trim().split(";") {
+        let t = item.trim()
+        if t.is_empty() { continue }
+        let parts = t.split(":")
+        if parts.len() != 2 { fail problem("seed must be 'frame:x0,y0,x1,y1,x2,y2,x3,y3', got '$t'") }
+        let fr = (try std.num.parse_u64(parts[0].trim())).ok() ?? fail problem("invalid seed frame '${parts[0]}'")
+        let coords = parts[1].trim().split(",")
+        if coords.len() != 8 { fail problem("seed quad must have 8 numbers, got ${coords.len()}") }
+        let v: Vec<f64> = []
+        for c in coords {
+            let fv = (try std.num.parse_f64(c.trim())).ok() ?? fail problem("invalid seed coord '$c'")
+            v.push(fv)
+        }
+        out.push(SeedSighting {
+            frame: fr,
+            quad: Quad {
+                c: [
+                    Vec2 { x: v[0], y: v[1] },
+                    Vec2 { x: v[2], y: v[3] },
+                    Vec2 { x: v[4], y: v[5] },
+                    Vec2 { x: v[6], y: v[7] },
+                ]
+            }
+        })
+    }
+    if out.is_empty() { fail problem("no seeds provided") }
+    for i in 1..out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0 && out[j - 1].frame > key.frame {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+    out
+}
+
+test "parse observe.jsonl groups planar multi-seed sightings and skips non-planar" {
+    let sample = "{\"kind\":\"text\",\"frame\":200,\"box_px\":[100,200,400,320],\"surface\":\"plane\",\"surface_id\":\"s1\",\"original\":\"A\",\"translation\":\"Alpha\"}\n{\"kind\":\"text\",\"frame\":120,\"quad_px\":[90,190,390,192,388,310,92,308],\"surface\":\"plane\",\"surface_id\":\"s1\"}\n{\"kind\":\"text\",\"frame\":150,\"box_px\":[500,100,700,220],\"surface\":\"curved\",\"surface_id\":\"c1\"}\n{\"kind\":\"speech\",\"start_s\":1.0,\"end_s\":2.0}\n"
+    let empty_filter: Vec<str> = []
+    let groups = parse_observe_jsonl(sample, 100, 300, empty_filter.view_of())
+    assert(groups.len() == 1)
+    assert(groups[0].id == "s1")
+    assert(groups[0].seeds.len() == 2)
+    assert(groups[0].seeds[0].frame == 120)
+    assert(groups[0].seeds[1].frame == 200)
+    assert((groups[0].seeds[0].quad.c[1].y - 192.0).abs() < 1.0e-6)
+}

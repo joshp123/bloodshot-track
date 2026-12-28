@@ -14,7 +14,7 @@ Use `bloodshot-track` whenever you need frame-accurate 6-DoF planar AR tracking,
 
 ## Workflow
 
-1. **Inspect telemetry first:** `bloodshot-track telemetry <clip.mp4>` returns native resolution, rational FPS, frame count, and real per-frame shutter exposure.
-2. **Track a surface from a verified 4K seed quad:** run `bloodshot-track track-plane` with `--from-frame`, `--to-frame`, `--ref-frame`, `--quad "x0,y0,x1,y1,x2,y2,x3,y3"`, `-o <out>.scene.json`, plus `--fusion-out`, `--usd-out`, and `--slit-out`.
+1. **Inspect telemetry first:** `bloodshot-track telemetry <clip.mp4>` returns native resolution, exact rational FPS (`50/1`, `24000/1001`, `60000/1001`), frame count, and real per-frame shutter exposure.
+2. **Track from `observe.jsonl` in one decode pass:** run `bloodshot-track track-batch <clip.mp4> --observe observe.jsonl --from-frame F0 --to-frame F1 -o shot.scene.json --fusion-dir ... --usd-dir ... --slit-dir ...`. Multiple sightings sharing a `surface_id` automatically seed multi-frame re-acquisition across full occlusions. For a single sign, use `track-plane` (with optional `--seeds`).
 3. **Verify at frame granularity:** always inspect the output `qc` JSON (`ok_frames`, `jerk_p95_px`, `step_mad_luma`) AND visually open the stabilized slit-scan JPEG. Straight vertical lines confirm zero wobble; bent or sawtooth lines mean the seed or visibility range failed.
 4. **Never smooth corners post-hoc:** preserve real camera gait and let the 6-DoF IMU-plane solver bridge occlusions and exits.

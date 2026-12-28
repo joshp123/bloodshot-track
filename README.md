@@ -24,7 +24,7 @@ blood build bloodshot_track.main --release --opt 3 -o build/bloodshot-track
 ./build/bloodshot-track self-test
 ```
 
-### Track a planar sign at native 4K
+### Track a planar sign at native 4K (single or multi-seed)
 
 ```sh
 ./build/bloodshot-track track-plane clip.mp4 \
@@ -37,13 +37,27 @@ blood build bloodshot_track.main --release --opt 3 -o build/bloodshot-track
   --slit-out sign_01_slit.jpg
 ```
 
+Pass `--seeds "frame:x0,y0,...;frame2:..."` to re-acquire across full occlusions or pan-outs.
+
+### Single-decode batch tracking from `observe.jsonl`
+
+Decode a clip span once and track every planar sighting grouped by `surface_id` into one unified `track-scene/1`:
+
+```sh
+./build/bloodshot-track track-batch clip.mp4 \
+  --observe observe.jsonl \
+  --from-frame 304 --to-frame 424 \
+  -o shot.scene.json \
+  --fusion-dir out/fusion --usd-dir out/usd --slit-dir out/slits
+```
+
 ### Run as an MCP server
 
 ```sh
 ./build/bloodshot-track mcp
 ```
 
-Tools (`telemetry`, `track_plane`, `self_test`) share one compile-time Blood struct definition so CLI flags and MCP JSON schemas never drift.
+Tools (`telemetry`, `track_plane`, `track_batch`, `self_test`) share one compile-time Blood struct definition so CLI flags and MCP JSON schemas never drift.
 
 ## `track-scene/1` Contract
 

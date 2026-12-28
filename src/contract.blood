@@ -104,6 +104,9 @@ pub struct PlaneAnchor {
     pub status: Vec<str>
     pub inlier_share: Vec<f64>
     pub ncc: Vec<f64>
+    pub original: Option<str> = .None
+    pub translation: Option<str> = .None
+    pub style: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -117,49 +120,18 @@ pub struct TrackScene {
 
 priv fn round_n(v: f64, scale: f64) -> f64 { (v * scale).round() / scale }
 
-/// Builds a canonical `TrackScene` (`track-scene/1`) from the ESM+6-DoF BA solution and telemetry.
-pub fn build_track_scene(
-    clip_name: str,
+/// Builds one `PlaneAnchor` from an ESM+6-DoF BA solution and optional observation metadata.
+pub fn build_plane_anchor(
     anchor_id: str,
-    width: u64,
-    height: u64,
-    fps_num: u64,
-    fps_den: u64,
-    from_frame: u64,
     ref_frame: u64,
-    fx: f64,
-    cx: f64,
-    cy: f64,
-    r_cam: [Mat3],
-    exposures: [f64],
-    shutter_angles: [f64],
     sl3: Sl3TrackResult,
     pose: PlanePoseResult,
-) -> TrackScene {
-    let n = r_cam.len()
+    original: Option<str>,
+    translation: Option<str>,
+    style: Option<str>,
+) -> PlaneAnchor {
+    let n = sl3.metrics.len()
     let s_mat = Mat3.diag(1.0, -1.0, -1.0)
-    let q_opt = spin(pose.q_off)
-    let samples: Vec<CameraSample> = []
-    for i in 0..n {
-        let r_cw = r_cam[i].mul(q_opt).mul(spin(pose.dw_frames[i]))
-        let r_usd = s_mat.mul(r_cw).mul(s_mat)
-        let c_w = pose.c_frames[i]
-        let t_usd = s_mat.apply(c_w)
-        let m16: Vec<f64> = [
-            round_n(r_usd.m[0], 1.0e7), round_n(r_usd.m[1], 1.0e7), round_n(r_usd.m[2], 1.0e7), round_n(t_usd.x, 1.0e7),
-            round_n(r_usd.m[3], 1.0e7), round_n(r_usd.m[4], 1.0e7), round_n(r_usd.m[5], 1.0e7), round_n(t_usd.y, 1.0e7),
-            round_n(r_usd.m[6], 1.0e7), round_n(r_usd.m[7], 1.0e7), round_n(r_usd.m[8], 1.0e7), round_n(t_usd.z, 1.0e7),
-            0.0, 0.0, 0.0, 1.0,
-        ]
-        samples.push(CameraSample {
-            frame: from_frame + i,
-            m: m16,
-            exposure_s: round_n(exposures[i], 1.0e6),
-            shutter_angle_deg: round_n(shutter_angles[i], 100.0),
-        })
-    }
-
-    // 3D world corners of the plane in OpenUSD coordinates
     let c_norm = Quad.project(sl3.tmpl.t_norm, sl3.tmpl.box_corners)
     let wc: Vec<Vec<f64>> = []
     for k in 0..4u64 {
@@ -196,16 +168,68 @@ pub fn build_track_scene(
         ncc.push(round_n(met.ncc, 1000.0))
     }
 
+    PlaneAnchor {
+        id: anchor_id.clone(),
+        ref_frame,
+        plane_normal_world: [round_n(n_usd.x, 1.0e6), round_n(n_usd.y, 1.0e6), round_n(n_usd.z, 1.0e6)],
+        world_corners: wc,
+        derived_quads: quads,
+        status,
+        inlier_share: inl,
+        ncc,
+        original: original.clone(),
+        translation: translation.clone(),
+        style: style.clone(),
+    }
+}
+
+/// Builds a canonical `TrackScene` (`track-scene/1`) from camera pose + one or more `PlaneAnchor`s.
+pub fn build_multi_anchor_scene(
+    clip_name: str,
+    width: u64,
+    height: u64,
+    fps_num: u64,
+    fps_den: u64,
+    from_frame: u64,
+    fx: f64,
+    cx: f64,
+    cy: f64,
+    r_cam: [Mat3],
+    exposures: [f64],
+    shutter_angles: [f64],
+    pose_cam: PlanePoseResult,
+    move anchors: Vec<PlaneAnchor>,
+) -> TrackScene {
+    let n = r_cam.len()
+    let s_mat = Mat3.diag(1.0, -1.0, -1.0)
+    let q_opt = spin(pose_cam.q_off)
+    let samples: Vec<CameraSample> = []
+    for i in 0..n {
+        let r_cw = r_cam[i].mul(q_opt).mul(spin(pose_cam.dw_frames[i]))
+        let r_usd = s_mat.mul(r_cw).mul(s_mat)
+        let t_usd = s_mat.apply(pose_cam.c_frames[i])
+        let m16: Vec<f64> = [
+            round_n(r_usd.m[0], 1.0e7), round_n(r_usd.m[1], 1.0e7), round_n(r_usd.m[2], 1.0e7), round_n(t_usd.x, 1.0e7),
+            round_n(r_usd.m[3], 1.0e7), round_n(r_usd.m[4], 1.0e7), round_n(r_usd.m[5], 1.0e7), round_n(t_usd.y, 1.0e7),
+            round_n(r_usd.m[6], 1.0e7), round_n(r_usd.m[7], 1.0e7), round_n(r_usd.m[8], 1.0e7), round_n(t_usd.z, 1.0e7),
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        samples.push(CameraSample {
+            frame: from_frame + i,
+            m: m16,
+            exposure_s: round_n(exposures[i], 1.0e6),
+            shutter_angle_deg: round_n(shutter_angles[i], 100.0),
+        })
+    }
     let med_exp = median_f64(exposures)
     let med_ang = median_f64(shutter_angles)
-
     TrackScene {
         shot: ShotSpec {
             clip: clip_name.clone(),
             plate: PlateSpec { width, height, source_frames: [from_frame, from_frame + n - 1] },
             clock: ClockSpec { fps: [fps_num, fps_den], first_frame: from_frame },
             shutter: ShutterSpec {
-                rolling_readout_seconds: round_n(pose.rs_s, 1.0e5),
+                rolling_readout_seconds: round_n(pose_cam.rs_s, 1.0e5),
                 median_exposure_seconds: round_n(med_exp, 1.0e6),
                 median_shutter_angle_deg: round_n(med_ang, 100.0),
             }
@@ -218,17 +242,34 @@ pub fn build_track_scene(
             },
             samples
         },
-        anchors: [PlaneAnchor {
-            id: anchor_id.clone(),
-            ref_frame,
-            plane_normal_world: [round_n(n_usd.x, 1.0e6), round_n(n_usd.y, 1.0e6), round_n(n_usd.z, 1.0e6)],
-            world_corners: wc,
-            derived_quads: quads,
-            status,
-            inlier_share: inl,
-            ncc
-        }]
+        anchors
     }
+}
+
+/// Builds a canonical `TrackScene` (`track-scene/1`) from a single-anchor ESM+6-DoF BA solution.
+pub fn build_track_scene(
+    clip_name: str,
+    anchor_id: str,
+    width: u64,
+    height: u64,
+    fps_num: u64,
+    fps_den: u64,
+    from_frame: u64,
+    ref_frame: u64,
+    fx: f64,
+    cx: f64,
+    cy: f64,
+    r_cam: [Mat3],
+    exposures: [f64],
+    shutter_angles: [f64],
+    sl3: Sl3TrackResult,
+    pose: PlanePoseResult,
+) -> TrackScene {
+    let anchor = build_plane_anchor(anchor_id, ref_frame, sl3, pose, .None, .None, .None)
+    build_multi_anchor_scene(
+        clip_name, width, height, fps_num, fps_den, from_frame,
+        fx, cx, cy, r_cam, exposures, shutter_angles, pose, move [anchor]
+    )
 }
 
 /// Emits a native DaVinci Resolve Fusion `.setting` (`CornerPositioner`) with exact pixel-center Y-up

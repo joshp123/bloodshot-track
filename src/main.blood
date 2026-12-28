@@ -10,6 +10,8 @@ pub enum Tool {
     Telemetry(TelemetryArgs)
     /// Tracks a planar surface at native resolution using multi-scale ESM on SL(3) + Tukey IRLS + global 6-DoF IMU/RS plane BA, emitting `track-scene/1` JSON, optional Resolve Fusion `.setting`, OpenUSD `.usda`, and stabilized slit-scan QC.
     TrackPlane(TrackPlaneArgs)
+    /// Single-decode batch tracker reading multi-seed planar sightings from `observe.jsonl` into one unified `track-scene/1` JSON plus optional per-anchor Fusion `.setting`, OpenUSD `.usda`, and slit-scan JPEGs.
+    TrackBatch(TrackBatchArgs)
     /// Runs the built-in synthetic sub-pixel conformance test (28 deg tilt, 2 Hz gait bob, 14% flicker, 40% occlusion).
     SelfTest(SelfTestArgs)
     /// Serves bloodshot-track tools over the Model Context Protocol (JSON-RPC on stdin/stdout).
@@ -43,6 +45,8 @@ pub struct TrackPlaneArgs {
     pub ref_frame: u64
     /// Seed quad corners at `ref_frame` in source pixels: `x0,y0,x1,y1,x2,y2,x3,y3` (TL,TR,BR,BL).
     pub quad: str
+    /// Optional additional verified sightings for re-acquisition across full occlusions: `frame:x0,y0,...;frame2:...`.
+    pub seeds: Option<str> = .None
     /// Calibrated focal length in pixels (omit to scale Osmo Pocket 4 2434 px @ 3840w to clip width).
     pub focal_px: Option<f64> = .None
     /// Rolling-shutter readout in seconds (negative = estimate in BA, default 0.014 for 4K50).
@@ -58,6 +62,37 @@ pub struct TrackPlaneArgs {
     pub usd_out: Option<str> = .None
     /// Optional output path for stabilized x-t slit-scan QC JPEG.
     pub slit_out: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct TrackBatchArgs {
+    /// Path to source MP4 clip.
+    @cli.Command(positional: true)
+    pub input: str
+    /// Path to source-linked `observe.jsonl` file containing planar `quad_px` or `box_px` sightings.
+    pub observe: str
+    /// First source frame index (inclusive).
+    pub from_frame: u64
+    /// Last source frame index (inclusive).
+    pub to_frame: u64
+    /// Optional comma-separated list of `surface_id`s to track (default: all planar sightings in range).
+    pub ids: Option<str> = .None
+    /// Calibrated focal length in pixels (omit to scale Osmo Pocket 4 2434 px @ 3840w to clip width).
+    pub focal_px: Option<f64> = .None
+    /// Rolling-shutter readout in seconds (negative = estimate in BA, default 0.014 for 4K50).
+    pub rolling_shutter_s: f64 = 0.014
+    /// Template width in pixels (112..480, default 420).
+    pub template_w: u64 = 420
+    /// Output path for unified multi-anchor `track-scene/1` JSON.
+    @cli.Command(short: "o")
+    pub output: str
+    /// Optional directory to write per-anchor Resolve Fusion `.setting` files.
+    pub fusion_dir: Option<str> = .None
+    /// Optional directory to write per-anchor OpenUSD `.usda` files.
+    pub usd_dir: Option<str> = .None
+    /// Optional directory to write per-anchor stabilized slit-scan JPEGs.
+    pub slit_dir: Option<str> = .None
 }
 
 @derive(Copy, std.Json, cli.Command, ArgumentType)
@@ -145,10 +180,14 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let cy = tel.height.to_f64() * 0.5
             let fx = a.focal_px ?? (2434.0 * tel.width.to_f64() / 3840.0)
             let k_mat = Mat3 { m: [fx, 0.0, cx, 0.0, fx, cy, 0.0, 0.0, 1.0] }
-            let ref_i = a.ref_frame - a.from_frame
+
+            let all_seeds: Vec<SeedSighting> = [SeedSighting { frame: a.ref_frame, quad: q_ref }]
+            if a.seeds is .Some(extra) {
+                for s in parse_seeds_spec(extra)? { all_seeds.push(s) }
+            }
 
             let t_esm0 = std.perf.now_ns()
-            let sl3 = track_esm_sl3(pyrs.view_of(), r_cam.view_of(), k_mat, ref_i, q_ref, a.template_w)?
+            let (sl3, ref_i) = track_esm_sl3_multi(pyrs.view_of(), r_cam.view_of(), k_mat, a.from_frame, all_seeds.view_of(), a.template_w)?
             let esm_ms = (std.perf.now_ns() - t_esm0).to_f64() / 1.0e6
 
             let t_ba0 = std.perf.now_ns()
@@ -160,7 +199,7 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
 
             let scene = build_track_scene(
                 basename(a.input), a.id, tel.width, tel.height,
-                tel.fps_num, tel.fps_den, a.from_frame, a.ref_frame,
+                tel.fps_num, tel.fps_den, a.from_frame, a.from_frame + ref_i,
                 fx, cx, cy, r_cam.view_of(), exposures.view_of(), angles.view_of(), sl3, pose
             )
             std.sys.Fs.write(a.output, std.bytes.of_str(std.json.encode(scene))) catch {
@@ -180,7 +219,112 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             }
             let total_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
             let esm_fps = (n_frames.to_f64() / (esm_ms / 1000.0).max(1.0e-6) * 10.0).round() / 10.0
-            "{\"id\":${std.json.encode(a.id)},\"frames\":$n_frames,\"ok_frames\":${qc.ok_frames},\"esm_fps\":$esm_fps,\"decode_ms\":${dec_ms.round()},\"pyramid_ms\":${pyr_ms.round()},\"esm_ms\":${esm_ms.round()},\"ba_ms\":${ba_ms.round()},\"total_ms\":${total_ms.round()},\"plane_tilt_deg\":${(pose.tilt_deg * 100.0).round() / 100.0},\"rs_ms\":${(pose.rs_s * 10000.0).round() / 10.0},\"median_dw_deg\":${(pose.median_dw_deg * 1000.0).round() / 1000.0},\"qc\":${std.json.encode(qc)}}"
+            "{\"id\":${std.json.encode(a.id)},\"frames\":$n_frames,\"seeds\":${all_seeds.len()},\"ok_frames\":${qc.ok_frames},\"esm_fps\":$esm_fps,\"decode_ms\":${dec_ms.round()},\"pyramid_ms\":${pyr_ms.round()},\"esm_ms\":${esm_ms.round()},\"ba_ms\":${ba_ms.round()},\"total_ms\":${total_ms.round()},\"plane_tilt_deg\":${(pose.tilt_deg * 100.0).round() / 100.0},\"rs_ms\":${(pose.rs_s * 10000.0).round() / 10.0},\"median_dw_deg\":${(pose.median_dw_deg * 1000.0).round() / 1000.0},\"qc\":${std.json.encode(qc)}}"
+        },
+        .TrackBatch(a) => {
+            let t0 = std.perf.now_ns()
+            let obs_bytes = std.sys.Fs.read(a.observe) catch {
+                std.sys.IoError { kind, .. } => fail problem("cannot read ${a.observe} ($kind)"),
+            }
+            let obs_text = std.text.from_utf8(obs_bytes) catch {
+                _ => fail problem("${a.observe} is not valid UTF-8"),
+            }
+            let filter_ids: Vec<str> = []
+            if a.ids is .Some(raw_ids) {
+                for tok in raw_ids.split(",") {
+                    let t = tok.trim()
+                    if !t.is_empty() { filter_ids.push(t.clone()) }
+                }
+            }
+            let groups = parse_observe_jsonl(obs_text, a.from_frame, a.to_frame, filter_ids.view_of())
+            if groups.is_empty() {
+                fail problem("no planar sightings found in ${a.observe} within [${a.from_frame}..${a.to_frame}]")
+            }
+
+            let tel = ClipTelemetry.read_mp4_window(a.input, .Some((a.from_frame, a.to_frame)))?
+            let fps = tel.fps()
+            let n_frames = a.to_frame - a.from_frame + 1
+            let t_dec0 = std.perf.now_ns()
+            let raw_frames = decode_luma_range(a.input, tel.width, tel.height, fps, a.from_frame, a.to_frame)?
+            let dec_ms = (std.perf.now_ns() - t_dec0).to_f64() / 1.0e6
+
+            let t_pyr0 = std.perf.now_ns()
+            let pyrs: Vec<GrayPyramid> = []
+            for f in move raw_frames {
+                pyrs.push(GrayPyramid.build(tel.width, tel.height, move f))
+            }
+            let pyr_ms = (std.perf.now_ns() - t_pyr0).to_f64() / 1.0e6
+
+            let r_cam: Vec<Mat3> = []
+            let exposures: Vec<f64> = []
+            let angles: Vec<f64> = []
+            for i in 0..n_frames {
+                if i < tel.frames.len() && tel.has_dbgi {
+                    let ft = tel.frames[i]
+                    r_cam.push(ypr_to_mat3(ft.yaw_deg, ft.pitch_deg, ft.roll_deg))
+                    exposures.push(ft.exposure_s)
+                    angles.push(ft.shutter_angle_deg)
+                } else {
+                    r_cam.push(Mat3.identity())
+                    exposures.push(1.0 / (2.0 * fps))
+                    angles.push(180.0)
+                }
+            }
+            let cx = tel.width.to_f64() * 0.5
+            let cy = tel.height.to_f64() * 0.5
+            let fx = a.focal_px ?? (2434.0 * tel.width.to_f64() / 3840.0)
+            let k_mat = Mat3 { m: [fx, 0.0, cx, 0.0, fx, cy, 0.0, 0.0, 1.0] }
+            let rs_opt: Option<f64> = if a.rolling_shutter_s >= 0.0 { .Some(a.rolling_shutter_s) } else { .None }
+
+            let anchors: Vec<PlaneAnchor> = []
+            let anchor_reports: Vec<str> = []
+            let best_pose: Option<PlanePoseResult> = .None
+            let best_ok = 0u64
+
+            for g in groups {
+                let t_a0 = std.perf.now_ns()
+                let (sl3, ref_i) = track_esm_sl3_multi(pyrs.view_of(), r_cam.view_of(), k_mat, a.from_frame, g.seeds.view_of(), a.template_w)?
+                let pose = solve_6dof_plane_ba(sl3, r_cam.view_of(), k_mat, tel.width, tel.height, fps, ref_i, rs_opt)
+                let slit_path: Option<str> = match a.slit_dir {
+                    .Some(dir) => .Some("$dir/${g.id}_slit.jpg"),
+                    .None => .None,
+                }
+                let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), ref_i, slit_path)?
+                let anc = build_plane_anchor(g.id, a.from_frame + ref_i, sl3, pose, g.original, g.translation, g.style)
+                let a_ms = (std.perf.now_ns() - t_a0).to_f64() / 1.0e6
+                anchor_reports.push("{\"id\":${std.json.encode(g.id)},\"seeds\":${g.seeds.len()},\"ok_frames\":${qc.ok_frames},\"ms\":${a_ms.round()},\"qc\":${std.json.encode(qc)}}")
+                if best_pose is .None || qc.ok_frames > best_ok {
+                    best_ok = qc.ok_frames
+                    best_pose = .Some(pose)
+                }
+                anchors.push(anc)
+            }
+
+            let cam_pose = best_pose ?? fail problem("no anchors solved")
+            let scene = build_multi_anchor_scene(
+                basename(a.input), tel.width, tel.height, tel.fps_num, tel.fps_den, a.from_frame,
+                fx, cx, cy, r_cam.view_of(), exposures.view_of(), angles.view_of(), cam_pose, move anchors
+            )
+            std.sys.Fs.write(a.output, std.bytes.of_str(std.json.encode(scene))) catch {
+                std.sys.IoError { kind, .. } => fail problem("cannot write ${a.output} ($kind)"),
+            }
+            for ai in 0..scene.anchors.len() {
+                let aid = scene.anchors[ai].id
+                if a.fusion_dir is .Some(fdir) {
+                    let setting = export_fusion_setting(scene, ai)?
+                    std.sys.Fs.write("$fdir/$aid.setting", std.bytes.of_str(setting)) catch {
+                        std.sys.IoError { kind, .. } => fail problem("cannot write $fdir/$aid.setting ($kind)"),
+                    }
+                }
+                if a.usd_dir is .Some(udir) {
+                    let usda = export_usda(scene, ai)?
+                    std.sys.Fs.write("$udir/$aid.usda", std.bytes.of_str(usda)) catch {
+                        std.sys.IoError { kind, .. } => fail problem("cannot write $udir/$aid.usda ($kind)"),
+                    }
+                }
+            }
+            let total_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+            "{\"clip\":${std.json.encode(basename(a.input))},\"frames\":$n_frames,\"anchor_count\":${scene.anchors.len()},\"decode_ms\":${dec_ms.round()},\"pyramid_ms\":${pyr_ms.round()},\"total_ms\":${total_ms.round()},\"anchors\":[${std.text.join(anchor_reports, ",")}]}"
         },
         .SelfTest(_) => {
             let t0 = std.perf.now_ns()
@@ -265,6 +409,7 @@ priv fn decode_mcp_tool(name: str, args: str) -> Tool fails { Problem } {
     match name {
         "telemetry" => .Telemetry(std.json.decode<TelemetryArgs>(args) catch { _ => fail problem("invalid telemetry arguments") }),
         "track_plane" => .TrackPlane(std.json.decode<TrackPlaneArgs>(args) catch { _ => fail problem("invalid track_plane arguments") }),
+        "track_batch" => .TrackBatch(std.json.decode<TrackBatchArgs>(args) catch { _ => fail problem("invalid track_batch arguments") }),
         "self_test" => .SelfTest(std.json.decode<SelfTestArgs>(args) catch { _ => fail problem("invalid self_test arguments") }),
         _ => fail problem("unknown tool '$name'"),
     }
