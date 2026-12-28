@@ -63,6 +63,7 @@ priv struct TrackInfo {
     width: u64 = 0
     height: u64 = 0
     sample_count: u64 = 0
+    sample_delta: u64 = 0
     duration_ticks: u64 = 0
     samples: Vec<SampleEntry> = []
 }
@@ -163,6 +164,16 @@ priv fn parse_track(data: [u8], trak: BoxSpan) -> TrackInfo {
                     sizes.push(u32_be(data, p).to_u64())
                     p += 4
                 }
+            }
+        }
+    }
+
+    // Read primary stts sample_delta so video tracks get exact container rational FPS (e.g. 24000/1001, 50/1, 60000/1001)
+    if find_box(data, stbl.start, stbl.end, fourcc("stts")) is .Some(stts) {
+        if stts.start + 16 <= stts.end {
+            let n = u32_be(data, stts.start + 4).to_u64()
+            if n > 0 {
+                info.sample_delta = u32_be(data, stts.start + 12).to_u64()
             }
         }
     }
@@ -420,6 +431,18 @@ priv fn interp_series(ts: [f64], ys: [f64], t: f64) -> f64 {
     ys[lo] + frac * (ys[hi] - ys[lo])
 }
 
+priv fn reduce_rational(num: u64, den: u64) -> (u64, u64) {
+    if num == 0 || den == 0 { return (50u64, 1u64) }
+    let a = num
+    let b = den
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    (num / a, den / a)
+}
+
 priv fn parse_mp4_telemetry(data: [u8], path: str, window: Option<(u64, u64)>) -> ClipTelemetry fails { Problem } {
     let moov = find_box(data, 0, data.len(), fourcc("moov")) ?? fail problem("no moov box in $path")
     let vide = TrackInfo {}
@@ -437,22 +460,20 @@ priv fn parse_mp4_telemetry(data: [u8], path: str, window: Option<(u64, u64)>) -
         }
     }
     if vide.sample_count == 0 { fail problem("no video track found in $path") }
-    let dur_s = vide.duration_ticks.to_f64() / std.num.max(vide.timescale, 1).to_f64()
-    let raw_fps = if dur_s > 0.0 { vide.sample_count.to_f64() / dur_s } else { 50.0 }
-    let (fps_num, fps_den) = if (raw_fps - 50.0).abs() < 0.5 {
-        (50u64, 1u64)
-    } else if (raw_fps - 25.0).abs() < 0.3 {
-        (25u64, 1u64)
-    } else if (raw_fps - 24.0).abs() < 0.2 {
-        (24u64, 1u64)
-    } else if (raw_fps - 23.976).abs() < 0.05 {
-        (24000u64, 1001u64)
-    } else if (raw_fps - 29.97).abs() < 0.05 {
-        (30000u64, 1001u64)
-    } else if (raw_fps - 59.94).abs() < 0.05 {
-        (60000u64, 1001u64)
+    let (fps_num, fps_den) = if vide.timescale > 0 && vide.sample_delta > 0 {
+        reduce_rational(vide.timescale, vide.sample_delta)
     } else {
-        (raw_fps.round().max(1.0).to_u64(), 1u64)
+        let dur_s = vide.duration_ticks.to_f64() / std.num.max(vide.timescale, 1).to_f64()
+        let raw_fps = if dur_s > 0.0 { vide.sample_count.to_f64() / dur_s } else { 50.0 }
+        if (raw_fps - 23.976023976).abs() < 0.015 {
+            (24000u64, 1001u64)
+        } else if (raw_fps - 29.97002997).abs() < 0.015 {
+            (30000u64, 1001u64)
+        } else if (raw_fps - 59.94005994).abs() < 0.025 {
+            (60000u64, 1001u64)
+        } else {
+            (raw_fps.round().max(1.0).to_u64(), 1u64)
+        }
     }
     let fps = fps_num.to_f64() / fps_den.to_f64()
 
@@ -543,4 +564,12 @@ test "decode packed djmd camera frame meta (ISO 70, exposure 1/100s, focus 5472)
     assert((iso - 70.0).abs() < 1.0e-3)
     assert((exp_s - 0.01).abs() < 1.0e-6)
     assert(focus == 5472)
+}
+
+test "exact container rational FPS reduction across NTSC and PAL rates" {
+    assert(reduce_rational(24000, 1001) == (24000, 1001))
+    assert(reduce_rational(30000, 1001) == (30000, 1001))
+    assert(reduce_rational(60000, 1001) == (60000, 1001))
+    assert(reduce_rational(50000, 1000) == (50, 1))
+    assert(reduce_rational(24000, 1000) == (24, 1))
 }

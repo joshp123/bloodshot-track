@@ -43,8 +43,8 @@ pub struct TrackPlaneArgs {
     pub ref_frame: u64
     /// Seed quad corners at `ref_frame` in source pixels: `x0,y0,x1,y1,x2,y2,x3,y3` (TL,TR,BR,BL).
     pub quad: str
-    /// Calibrated focal length in pixels (default 2434.0 for 3840x2160 Osmo Pocket 4).
-    pub focal_px: f64 = 2434.0
+    /// Calibrated focal length in pixels (omit to scale Osmo Pocket 4 2434 px @ 3840w to clip width).
+    pub focal_px: Option<f64> = .None
     /// Rolling-shutter readout in seconds (negative = estimate in BA, default 0.014 for 4K50).
     pub rolling_shutter_s: f64 = 0.014
     /// Template width in pixels (112..480, default 420).
@@ -143,7 +143,8 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             }
             let cx = tel.width.to_f64() * 0.5
             let cy = tel.height.to_f64() * 0.5
-            let k_mat = Mat3 { m: [a.focal_px, 0.0, cx, 0.0, a.focal_px, cy, 0.0, 0.0, 1.0] }
+            let fx = a.focal_px ?? (2434.0 * tel.width.to_f64() / 3840.0)
+            let k_mat = Mat3 { m: [fx, 0.0, cx, 0.0, fx, cy, 0.0, 0.0, 1.0] }
             let ref_i = a.ref_frame - a.from_frame
 
             let t_esm0 = std.perf.now_ns()
@@ -160,7 +161,7 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let scene = build_track_scene(
                 basename(a.input), a.id, tel.width, tel.height,
                 tel.fps_num, tel.fps_den, a.from_frame, a.ref_frame,
-                a.focal_px, cx, cy, r_cam.view_of(), exposures.view_of(), angles.view_of(), sl3, pose
+                fx, cx, cy, r_cam.view_of(), exposures.view_of(), angles.view_of(), sl3, pose
             )
             std.sys.Fs.write(a.output, std.bytes.of_str(std.json.encode(scene))) catch {
                 std.sys.IoError { kind, .. } => fail problem("cannot write ${a.output} ($kind)"),
