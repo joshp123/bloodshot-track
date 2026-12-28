@@ -1,0 +1,263 @@
+/// Agent friction & bug reporting (`--complaints` / `complaints` field on every CLI & MCP call).
+/// If `BLOODSHOT_TRACK_COMPLAINTS` names a local file, appends one atomic Markdown entry.
+/// Otherwise returns a privacy-scrubbed prefilled GitHub new-issue URL (nothing leaves the machine).
+namespace bloodshot_track
+
+priv const NEW_ISSUE: str = "https://github.com/joshp123/bloodshot-track/issues/new"
+priv const LONGEST_LINK: u64 = 5500
+
+pub struct Complaint {
+    pub said: str
+    pub tool: str
+    pub arguments: str
+    pub arguments_in_public: str
+    pub paths: Vec<str>
+}
+
+priv fn has_sep(s: str) -> bool { s.contains("/") || s.contains("\\") }
+
+priv fn names_file(s: str) -> bool {
+    let lower = s.lower()
+    lower.contains(".mp4") || lower.contains(".mov") || lower.contains(".mkv")
+        || lower.contains(".json") || lower.contains(".jsonl")
+        || lower.contains(".jpg") || lower.contains(".jpeg") || lower.contains(".png")
+        || lower.contains(".setting") || lower.contains(".usda")
+}
+
+priv fn is_path_key(k: str) -> bool {
+    k == "input" || k == "output" || k == "observe" || k == "scene"
+        || k == "fusion_out" || k == "usd_out" || k == "slit_out" || k == "verify_out"
+        || k == "fusion_dir" || k == "usd_dir" || k == "slit_dir" || k == "verify_dir"
+}
+
+pub fn Complaint.in_call(tool: str, arguments: str) -> Option<Complaint> {
+    let val = (try std.json.Value.parse(arguments)).ok() ?? return .None
+    let .Object { keys, values } = val else { return .None }
+    let said = ""
+    let raw_args: Vec<str> = []
+    let pub_args: Vec<str> = []
+    let paths: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let txt = if values[i] is .Str { value } { value.clone() } else { "" }
+        if k == "complaints" {
+            said = txt
+            continue
+        }
+        raw_args.push("$k: ${values[i].encode()}")
+        if is_path_key(k) || has_sep(txt) || names_file(txt) {
+            pub_args.push("$k: [path]")
+            if !txt.is_empty() { paths.push(txt) }
+        } else if k == "id" && !txt.is_empty() {
+            pub_args.push("$k: [id]")
+            paths.push(txt)
+        } else {
+            pub_args.push("$k: ${values[i].encode()}")
+        }
+    }
+    if said.trim().is_empty() { return .None }
+    .Some(Complaint {
+        said,
+        tool: tool.clone(),
+        arguments: std.text.join(raw_args, ", "),
+        arguments_in_public: std.text.join(pub_args, ", "),
+        paths,
+    })
+}
+
+pub fn Complaint.in_command(words: [str]) -> Option<Complaint> {
+    let said = ""
+    let others: Vec<str> = []
+    let i = 0u64
+    while i < words.len() {
+        if words[i] == "--complaints" && i + 1 < words.len() {
+            i += 1
+            said = words[i].clone()
+        } else if words[i].starts_with("--complaints=") {
+            said = "${words[i]["--complaints=".len()..]}"
+        } else {
+            others.push(words[i].clone())
+        }
+        i += 1
+    }
+    if said.trim().is_empty() || others.is_empty() { return .None }
+    let pub_args: Vec<str> = []
+    let paths: Vec<str> = []
+    for j in 1..others.len() {
+        let w = others[j]
+        let prev = if j > 1 && others[j - 1].starts_with("-") { others[j - 1] } else { "" }
+        if prev == "-o" || prev == "--output" || prev == "--observe" || prev == "--scene"
+            || prev == "--fusion-out" || prev == "--usd-out" || prev == "--slit-out" || prev == "--verify-out"
+            || prev == "--fusion-dir" || prev == "--usd-dir" || prev == "--slit-dir" || prev == "--verify-dir" {
+            pub_args.push("[path]")
+            paths.push(w.clone())
+        } else if prev == "--id" {
+            pub_args.push("[id]")
+            paths.push(w.clone())
+        } else if has_sep(w) || names_file(w) {
+            pub_args.push("[path]")
+            paths.push(w.clone())
+        } else {
+            pub_args.push(w.clone())
+        }
+    }
+    .Some(Complaint {
+        said,
+        tool: others[0].clone(),
+        arguments: std.text.join(others[1..].to_vec(), " "),
+        arguments_in_public: std.text.join(pub_args, " "),
+        paths,
+    })
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn scrub_dates(text: str) -> str {
+    let b: [u8] = text
+    let n = b.len()
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        if i + 10 <= n && is_digit(b[i]) && is_digit(b[i + 1]) && is_digit(b[i + 2]) && is_digit(b[i + 3])
+            && (b[i + 4] == '-' || b[i + 4] == '_') && is_digit(b[i + 5]) && is_digit(b[i + 6])
+            && b[i + 7] == b[i + 4] && is_digit(b[i + 8]) && is_digit(b[i + 9]) {
+            for c in std.bytes.of_str("[date]") { out.push(c) }
+            i += 10
+            continue
+        }
+        if i + 8 <= n && ((b[i] == '2' && b[i + 1] == '0') || (b[i] == '1' && b[i + 1] == '9'))
+            && is_digit(b[i + 2]) && is_digit(b[i + 3])
+            && is_digit(b[i + 4]) && is_digit(b[i + 5]) && is_digit(b[i + 6]) && is_digit(b[i + 7]) {
+            for c in std.bytes.of_str("[date]") { out.push(c) }
+            i += 8
+            continue
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn end_of_path(text: str) -> u64 {
+    let end = text.len()
+    for stop in [" ", ": ", ". ", ", ", "\"", "'", "`", "\n", "}", "]", ")"] {
+        end = std.num.min(end, std.text.find(text, stop) ?? end)
+    }
+    end
+}
+
+priv fn looks_like_real_path(w: str) -> bool {
+    if w.starts_with("http://") || w.starts_with("https://") { return false }
+    if w.starts_with("/") || w.starts_with("~/") || w.starts_with("./") || w.starts_with("../") || w.starts_with("\\\\") {
+        return true
+    }
+    let b: [u8] = w
+    if b.len() >= 3 && ((b[0] >= 'A' && b[0] <= 'Z') || (b[0] >= 'a' && b[0] <= 'z')) && b[1] == ':' && (b[2] == '\\' || b[2] == '/') {
+        return true
+    }
+    // Preserve generic tool/contract filenames in prose while scrubbing camera/media files
+    let low = w.lower()
+    if low == "observe.jsonl" || low == "scene.json" || low == "verify.jpg" || low == "slit.jpg" { return false }
+    low.contains(".mp4") || low.contains(".mov") || low.contains(".mkv") || low.contains(".insv")
+}
+
+pub fn Complaint.scrub(c: Complaint, text: str) -> str needs { std.sys.Env } {
+    let out = text.clone()
+    for p in c.paths {
+        if p.len() >= 3 { out = out.replace(p, "[path]") }
+    }
+    for env_k in ["HOME", "PWD", "USERPROFILE"] {
+        if std.sys.Env.var(env_k) is .Some(v) {
+            if v.len() > 3 { out = out.replace(v, "[path]") }
+        }
+    }
+    for root in ["/Volumes/", "/Users/", "/home/", "/private/", "/tmp/", "/var/", "/mnt/", "/media/"] {
+        let guard = 0u64
+        while guard < 16 {
+            guard += 1
+            let idx = std.text.find(out, root) ?? break
+            let rest = "${out[idx..]}"
+            let stop = end_of_path(rest)
+            out = "${out[..idx]}[path]${rest[stop..]}"
+        }
+    }
+    let words = out.split(" ")
+    let cleaned: Vec<str> = []
+    for w in words {
+        if looks_like_real_path(w) {
+            cleaned.push("[path]")
+        } else {
+            cleaned.push(scrub_dates(w))
+        }
+    }
+    std.text.join(cleaned, " ")
+}
+
+priv fn url_encode(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Form)
+    out
+}
+
+priv fn push_fitting(mut link: str, text: str, room: u64) {
+    let end = text.len()
+    let enc = url_encode(text)
+    while enc.len() > room && end > 0 {
+        end = std.text.floor_char_boundary(text, end * 9 / 10)
+        enc = url_encode("${text[..end]} [cut]")
+    }
+    link.push(enc)
+}
+
+pub fn Complaint.issue_link(c: Complaint, failure: Option<str>) -> str needs { std.sys.Env } {
+    let link = "$NEW_ISSUE?title="
+    let title = c.scrub(c.said.trim().lines()[0])
+    push_fitting(mut link, title, 180)
+    link.push("&body=")
+    push_fitting(mut link, c.scrub(c.said), 2000)
+    let facts = "\n\n<details><summary>Technical facts</summary>\n\nCalled: `bloodshot-track ${c.tool} ${c.scrub(c.arguments_in_public)}`\nVersion: `${VERSION}`\n"
+    let status = match failure {
+        .Some(reason) => "Result: failed (${c.scrub(reason)})\n",
+        .None => "Result: succeeded\n",
+    }
+    push_fitting(mut link, "$facts$status\n</details>", LONGEST_LINK - link.len())
+    link
+}
+
+pub fn Complaint.record(c: Complaint, answer: str, failed: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if std.sys.Env.var("BLOODSHOT_TRACK_COMPLAINTS") is .Some(file) {
+        let when = std.time.format_rfc3339(std.sys.Clock.wall())
+        let entry = "## $when bloodshot-track ${c.tool}\n\n${c.said}\n\nCalled: ${c.arguments}\n\nAnswered: $answer\n\n"
+        let res = try {
+            let opened = std.sys.Fs.open(file, .Append)?
+            let wr = try std.sys.Fs.write_all(opened, entry)
+            std.sys.Fs.close(move opened)?
+            wr?
+        }
+        return match res {
+            .Ok(_) => "Complaint logged to $file.",
+            .Err(std.sys.IoError { kind, .. }) => "Could not write complaint to $file ($kind).",
+        }
+    }
+    let fail_opt: Option<str> = if failed { .Some(answer.clone()) } else { .None }
+    "Nothing was sent. Share this prefilled GitHub issue link (local paths and dates scrubbed) with the user to review before opening: ${c.issue_link(fail_opt)}"
+}
+
+test "complaint scrubs absolute paths, filenames, and dates without mangling technical prose" {
+    provide { std.sys.Host } {
+        let call = "{\"input\":\"/Volumes/Private Drive/2025-01-15/clip_20250115.mp4\",\"id\":\"secret_shop\",\"complaints\":\"decode/track failed on /Users/alice/trip_2025-01-15.mp4 with observe.jsonl\"}"
+        let c = match Complaint.in_call("track_plane", call) {
+            .Some(v) => v,
+            .None => { assert(false); return },
+        }
+        let link = c.issue_link(.Some("cannot open /Volumes/Private Drive/2025-01-15/clip_20250115.mp4"))
+        assert(link.starts_with(NEW_ISSUE))
+        assert(!link.contains("Private"))
+        assert(!link.contains("alice"))
+        assert(!link.contains("20250115"))
+        assert(!link.contains("secret_shop"))
+        let low = link.lower()
+        assert(low.contains("decode%2ftrack") || low.contains("decode/track"))
+        assert(low.contains("observe.jsonl"))
+    }
+}

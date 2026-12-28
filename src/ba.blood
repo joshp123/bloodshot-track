@@ -240,12 +240,13 @@ pub fn solve_6dof_plane_ba(
     let h_lim = img_h.to_f64() - 24.0
     for i in 0..n {
         let met = sl3.metrics[i]
-        let wi = if met.ok { (met.inlier_share * met.ncc.max(0.0)).max(0.05).sqrt() } else { 0.0 }
+        let ncc_w = ((met.ncc - 0.45).max(0.0) / 0.55)
+        let wi = if met.ok && ncc_w > 0.0 { (met.inlier_share * ncc_w).max(0.05).sqrt() } else { 0.0 }
         obs_w.push(wi)
         for g in 0..25u64 {
             let pt = sl3.h_frames[i].project(grid_norm[g])
             obs_y.push(pt)
-            obs_in.push(met.ok && pt.x > 24.0 && pt.x < w_lim && pt.y > 24.0 && pt.y < h_lim)
+            obs_in.push(met.ok && ncc_w > 0.05 && pt.x > 24.0 && pt.x < w_lim && pt.y > 24.0 && pt.y < h_lim)
         }
     }
 
@@ -525,14 +526,20 @@ pub fn solve_6dof_plane_ba(
         let qba = Quad { c: qc }
         corners_ba.push(qba)
         let met = sl3.metrics[i]
-        let alpha = if met.ok && met.vis_share >= 0.45 {
-            1.0
-        } else if met.ok && met.vis_share >= 0.22 {
-            (met.vis_share - 0.22) / 0.23
-        } else {
-            0.0
-        }
         let qsl = sl3.corners[i]
+        let ba_dev = 0.0
+        for k in 0..4u64 {
+            let d = qsl.c[k].minus(qba.c[k]).length()
+            if d > ba_dev { ba_dev = d }
+        }
+        // Smooth, physically gated ESM <-> 6-DoF BA handoff:
+        // - ramps smoothly with visibility (0.25..0.55) and photometric NCC (0.55..0.78)
+        // - Tukey-gates away raw 2D ESM whenever glare/blur/occlusion pulls it >4 px off the rigid 3D plane
+        let a_vis = ((met.vis_share - 0.25) / 0.30).clamp(0.0, 1.0)
+        let a_ncc = ((met.ncc - 0.55) / 0.23).clamp(0.0, 1.0)
+        let r_g = ba_dev / 4.5
+        let a_geom = if ba_dev <= 2.5 { 1.0 } else { 1.0 / (1.0 + r_g * r_g * r_g * r_g) }
+        let alpha = if met.ok { a_vis * a_ncc * a_geom } else { 0.0 }
         corners_hybrid.push(Quad {
             c: [
                 qsl.c[0].scaled(alpha).plus(qba.c[0].scaled(1.0 - alpha)),

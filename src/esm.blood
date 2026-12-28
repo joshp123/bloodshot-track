@@ -51,7 +51,9 @@ priv fn fill_sl3_jac_row(fu: f64, fv: f64, u: f64, v: f64, cw: f64, mut out: Vec
 }
 
 /// Builds a 3-level ESM-SL(3) canonical planar template from a reference frame pyramid and seed quad.
-pub fn PlanarTemplate.build(ref_pyr: GrayPyramid, q_ref: Quad, target_w: u64) -> PlanarTemplate fails { Problem } {
+/// When `is_axis_box` is true (seed came from an axis-aligned VLM `box_px`), outer corner wedges
+/// (`u^2 + v^2 > 1.15`) are excluded so background pixels around a tilted sign cannot drag the fit.
+pub fn PlanarTemplate.build_for_seed(ref_pyr: GrayPyramid, q_ref: Quad, target_w: u64, is_axis_box: bool) -> PlanarTemplate fails { Problem } {
     let (w0, h0) = q_ref.size()
     if w0 < 8.0 || h0 < 8.0 { fail problem("seed quad is too small (${w0}x${h0} px)") }
     let aspect = w0 / h0.max(1.0)
@@ -100,9 +102,14 @@ pub fn PlanarTemplate.build(ref_pyr: GrayPyramid, q_ref: Quad, target_w: u64) ->
         let cand_grad: Vec<f64> = []
         for y in py0..(lh - py0) {
             let row = y * lw
+            let vn = (y.to_f64() + 0.5) * (2.0 / lh.to_f64()) - 1.0
             for x in px0..(lw - px0) {
                 let k = row + x
                 if !in_ref[k] { continue }
+                if is_axis_box {
+                    let un = (x.to_f64() + 0.5) * (2.0 / lw.to_f64()) - 1.0
+                    if un * un + vn * vn > 1.15 { continue }
+                }
                 let g = (du0[k] * du0[k] + dv0[k] * dv0[k]).sqrt()
                 cand_idx.push(k)
                 cand_grad.push(g)
@@ -140,6 +147,10 @@ pub fn PlanarTemplate.build(ref_pyr: GrayPyramid, q_ref: Quad, target_w: u64) ->
         levels.push(PyrLevel { w: lw, h: lh, t_lvl, idx, u: u_s, v: v_s, f0, f1, f2, j_ref })
     }
     PlanarTemplate { w, h, box_corners, t_norm, h_ref, levels }
+}
+
+pub fn PlanarTemplate.build(ref_pyr: GrayPyramid, q_ref: Quad, target_w: u64) -> PlanarTemplate fails { Problem } {
+    PlanarTemplate.build_for_seed(ref_pyr, q_ref, target_w, false)?
 }
 
 pub fn PlanarTemplate.corners(tmpl: PlanarTemplate, h_norm_to_4k: Mat3) -> Quad {
@@ -290,7 +301,7 @@ pub fn PlanarTemplate.align(tmpl: PlanarTemplate, pyr: GrayPyramid, h_init: Mat3
         if lvl_idx == 0 {
             let vis_share = last_vis.to_f64() / m_cnt.to_f64()
             let inl_share = last_inl.to_f64() / std.num.max(last_vis, 1).to_f64()
-            let ok = inl_share > 0.24 && last_ncc > 0.48 && vis_share > 0.16 && last_inl >= 60
+            let ok = inl_share > 0.24 && last_ncc > 0.52 && vis_share > 0.28 && last_inl >= 60
             last = AlignMetrics { inlier_share: inl_share, ncc: last_ncc, mad: last_mad, vis_share, ok }
         }
     }
@@ -399,23 +410,24 @@ pub fn track_esm_sl3_multi(
     let n = pyrs.len()
     if seeds.is_empty() { fail problem("at least one seed sighting is required") }
     let best_s = 0u64
-    let best_area = -1.0
+    let best_score = -1.0
     for si in 0..seeds.len() {
         let s = seeds[si]
         if s.frame < from_frame || s.frame >= from_frame + n {
             fail problem("seed frame ${s.frame} outside [${from_frame}..${from_frame + n - 1}]")
         }
         let (sw, sh) = s.quad.size()
-        let area = sw * sh
-        if area > best_area {
-            best_area = area
+        // Prefer tight perspective quad_px seeds over loose axis-aligned box_px seeds
+        let score = sw * sh * (if s.is_axis_box { 0.75 } else { 1.0 })
+        if score > best_score {
+            best_score = score
             best_s = si
         }
     }
     let ref_i = seeds[best_s].frame - from_frame
     let q_ref = seeds[best_s].quad
     let ki = k_mat.inv()
-    let tmpl = PlanarTemplate.build(pyrs[ref_i], q_ref, target_w)?
+    let tmpl = PlanarTemplate.build_for_seed(pyrs[ref_i], q_ref, target_w, seeds[best_s].is_axis_box)?
     let h_frames: Vec<Mat3> = [Mat3.identity() for _ in 0..n]
     let metrics: Vec<AlignMetrics> = [AlignMetrics { inlier_share: 0.0, ncc: 0.0, mad: 99.0, vis_share: 0.0, ok: false } for _ in 0..n]
     h_frames[ref_i] = tmpl.h_ref

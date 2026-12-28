@@ -112,7 +112,7 @@ pub struct PlaneAnchor {
 @derive(std.Json)
 pub struct TrackScene {
     pub contract: str = "track-scene/1"
-    pub producer: str = "bloodshot-track/0.1.0"
+    pub producer: str = "bloodshot-track/0.2.0"
     pub shot: ShotSpec
     pub camera: CameraTrack
     pub anchors: Vec<PlaneAnchor>

@@ -2,16 +2,18 @@
 /// `track-scene/1` / `.usda` / Resolve Fusion exporter, and every-frame QC verifier.
 namespace bloodshot_track
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 @derive(cli.Command, ToolList)
 pub enum Tool {
     /// Parses native MP4 camera telemetry (`djmd` ISO/exposure/focus + `dbgi` 50 Hz gimbal Euler) with zero ffprobe/Python.
     Telemetry(TelemetryArgs)
-    /// Tracks a planar surface at native resolution using multi-scale ESM on SL(3) + Tukey IRLS + global 6-DoF IMU/RS plane BA, emitting `track-scene/1` JSON, optional Resolve Fusion `.setting`, OpenUSD `.usda`, and stabilized slit-scan QC.
+    /// Tracks a planar surface at native resolution using multi-scale ESM on SL(3) + Tukey IRLS + global 6-DoF IMU/RS plane BA, emitting `track-scene/1` JSON, optional Resolve Fusion `.setting`, OpenUSD `.usda`, stabilized slit-scan, and 3x2 visual verification sheet.
     TrackPlane(TrackPlaneArgs)
-    /// Single-decode batch tracker reading multi-seed planar sightings from `observe.jsonl` into one unified `track-scene/1` JSON plus optional per-anchor Fusion `.setting`, OpenUSD `.usda`, and slit-scan JPEGs.
+    /// Single-decode batch tracker reading multi-seed planar sightings from `observe.jsonl` into one unified `track-scene/1` JSON plus optional per-anchor Fusion `.setting`, OpenUSD `.usda`, slit-scans, and visual verification sheets.
     TrackBatch(TrackBatchArgs)
+    /// Renders a 3x2 visual verification contact sheet JPEG (with colour-coded tracked quad overlays at entry, 25%, ref, worst-jerk, 75%, and exit) plus honest visibility ranges for an existing `track-scene/1` JSON.
+    Inspect(InspectArgs)
     /// Runs the built-in synthetic sub-pixel conformance test (28 deg tilt, 2 Hz gait bob, 14% flicker, 40% occlusion).
     SelfTest(SelfTestArgs)
     /// Serves bloodshot-track tools over the Model Context Protocol (JSON-RPC on stdin/stdout).
@@ -27,6 +29,8 @@ pub struct TelemetryArgs {
     /// Optional JSON output path for full per-frame telemetry.
     @cli.Command(short: "o")
     pub output: Option<str> = .None
+    /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
+    pub complaints: Option<str> = .None
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
@@ -43,8 +47,11 @@ pub struct TrackPlaneArgs {
     pub to_frame: u64
     /// Seed reference frame index inside [from_frame..to_frame].
     pub ref_frame: u64
-    /// Seed quad corners at `ref_frame` in source pixels: `x0,y0,x1,y1,x2,y2,x3,y3` (TL,TR,BR,BL).
-    pub quad: str
+    /// Seed quad corners at `ref_frame` in source pixels: `x0,y0,x1,y1,x2,y2,x3,y3` (TL,TR,BR,BL). Optional when `--box` is given.
+    pub quad: Option<str> = .None
+    /// Axis-aligned bounding box at `ref_frame` in source pixels: `x0,y0,x1,y1` (matching `observe.jsonl` `box_px`). Automatically downweights outer corners for tilted signs.
+    @cli.Command(long: "box")
+    pub box_px: Option<str> = .None
     /// Optional additional verified sightings for re-acquisition across full occlusions: `frame:x0,y0,...;frame2:...`.
     pub seeds: Option<str> = .None
     /// Calibrated focal length in pixels (omit to scale Osmo Pocket 4 2434 px @ 3840w to clip width).
@@ -62,6 +69,10 @@ pub struct TrackPlaneArgs {
     pub usd_out: Option<str> = .None
     /// Optional output path for stabilized x-t slit-scan QC JPEG.
     pub slit_out: Option<str> = .None
+    /// Optional output path for 3x2 visual verification contact sheet JPEG with tracked quad overlays.
+    pub verify_out: Option<str> = .None
+    /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
+    pub complaints: Option<str> = .None
 }
 
 @derive(std.Json, cli.Command, ArgumentType)
@@ -70,7 +81,7 @@ pub struct TrackBatchArgs {
     /// Path to source MP4 clip.
     @cli.Command(positional: true)
     pub input: str
-    /// Path to source-linked `observe.jsonl` file containing planar `quad_px` or `box_px` sightings.
+    /// Path to source-linked `observe.jsonl` (one JSON object per line, e.g. `{"kind":"text","frame":360,"box_px":[x0,y0,x1,y1],"surface":"plane","surface_id":"s1"}` or `"quad_px":[8 ints]`).
     pub observe: str
     /// First source frame index (inclusive).
     pub from_frame: u64
@@ -93,13 +104,36 @@ pub struct TrackBatchArgs {
     pub usd_dir: Option<str> = .None
     /// Optional directory to write per-anchor stabilized slit-scan JPEGs.
     pub slit_dir: Option<str> = .None
+    /// Optional directory to write per-anchor 3x2 visual verification contact sheet JPEGs.
+    pub verify_dir: Option<str> = .None
+    /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
+    pub complaints: Option<str> = .None
 }
 
-@derive(Copy, std.Json, cli.Command, ArgumentType)
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct InspectArgs {
+    /// Path to source MP4 clip.
+    @cli.Command(positional: true)
+    pub input: str
+    /// Path to existing `track-scene/1` JSON file.
+    pub scene: str
+    /// Anchor ID inside `scene.json` to inspect (default: first anchor).
+    pub id: Option<str> = .None
+    /// Output path for 3x2 visual verification contact sheet JPEG.
+    @cli.Command(short: "o")
+    pub output: str
+    /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
 pub struct SelfTestArgs {
     /// Unused placeholder flag for zero-argument MCP invocation.
     pub verbose: bool = false
+    /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
+    pub complaints: Option<str> = .None
 }
 
 priv fn parse_quad_csv(s: str) -> Quad fails { Problem } {
@@ -120,6 +154,44 @@ priv fn parse_quad_csv(s: str) -> Quad fails { Problem } {
     }
 }
 
+priv fn parse_box_csv(s: str) -> Quad fails { Problem } {
+    let parts = s.trim().split(",")
+    if parts.len() != 4 { fail problem("box must have 4 comma-separated numbers (x0,y0,x1,y1), got ${parts.len()}") }
+    let vals: Vec<f64> = []
+    for p in parts {
+        let v = (try std.num.parse_f64(p.trim())).ok() ?? fail problem("invalid box coordinate: '$p'")
+        vals.push(v)
+    }
+    if vals[2] <= vals[0] || vals[3] <= vals[1] {
+        fail problem("box requires x1 > x0 and y1 > y0, got '$s'")
+    }
+    Quad {
+        c: [
+            Vec2 { x: vals[0], y: vals[1] },
+            Vec2 { x: vals[2], y: vals[1] },
+            Vec2 { x: vals[2], y: vals[3] },
+            Vec2 { x: vals[0], y: vals[3] },
+        ]
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { Problem } {
+    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot create output directory $dir ($kind)"),
+        }
+    }
+}
+
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { Problem } {
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot create output directory $dir ($kind)"),
+        }
+    }
+}
+
 priv fn basename(path: str) -> str {
     let parts = path.split("/")
     if parts.is_empty() { path } else { parts[parts.len() - 1].clone() }
@@ -132,6 +204,7 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let tel = ClipTelemetry.read_mp4(a.input)?
             let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
             if a.output is .Some(out) {
+                ensure_parent_dir(out)?
                 let encoded = std.json.encode(tel)
                 std.sys.Fs.write(out, std.bytes.of_str(encoded)) catch {
                     std.sys.IoError { kind, .. } => fail problem("cannot write $out ($kind)"),
@@ -143,7 +216,20 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
         },
         .TrackPlane(a) => {
             let t0 = std.perf.now_ns()
-            let q_ref = parse_quad_csv(a.quad)?
+            let (q_ref, is_axis_box) = match a.quad {
+                .Some(qs) => (parse_quad_csv(qs)?, false),
+                .None => match a.box_px {
+                    .Some(bs) => (parse_box_csv(bs)?, true),
+                    .None => fail problem("provide --quad x0,y0,x1,y1,x2,y2,x3,y3 or --box x0,y0,x1,y1"),
+                },
+            }
+            // Fail fast & auto-create output parent dirs BEFORE 4K decode!
+            ensure_parent_dir(a.output)?
+            if a.fusion_out is .Some(fp) { ensure_parent_dir(fp)? }
+            if a.usd_out is .Some(up) { ensure_parent_dir(up)? }
+            if a.slit_out is .Some(sp) { ensure_parent_dir(sp)? }
+            if a.verify_out is .Some(vp) { ensure_parent_dir(vp)? }
+
             let tel = ClipTelemetry.read_mp4_window(a.input, .Some((a.from_frame, a.to_frame)))?
             let fps = tel.fps()
             if a.ref_frame < a.from_frame || a.ref_frame > a.to_frame {
@@ -181,7 +267,7 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let fx = a.focal_px ?? (2434.0 * tel.width.to_f64() / 3840.0)
             let k_mat = Mat3 { m: [fx, 0.0, cx, 0.0, fx, cy, 0.0, 0.0, 1.0] }
 
-            let all_seeds: Vec<SeedSighting> = [SeedSighting { frame: a.ref_frame, quad: q_ref }]
+            let all_seeds: Vec<SeedSighting> = [SeedSighting { frame: a.ref_frame, quad: q_ref, is_axis_box }]
             if a.seeds is .Some(extra) {
                 for s in parse_seeds_spec(extra)? { all_seeds.push(s) }
             }
@@ -195,7 +281,7 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let pose = solve_6dof_plane_ba(sl3, r_cam.view_of(), k_mat, tel.width, tel.height, fps, ref_i, rs_opt)
             let ba_ms = (std.perf.now_ns() - t_ba0).to_f64() / 1.0e6
 
-            let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), ref_i, a.slit_out)?
+            let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), a.from_frame, ref_i, a.slit_out, a.verify_out)?
 
             let scene = build_track_scene(
                 basename(a.input), a.id, tel.width, tel.height,
@@ -240,6 +326,12 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             if groups.is_empty() {
                 fail problem("no planar sightings found in ${a.observe} within [${a.from_frame}..${a.to_frame}]")
             }
+            // Fail fast & auto-create output directories BEFORE 4K decode!
+            ensure_parent_dir(a.output)?
+            if a.fusion_dir is .Some(d) { ensure_dir(d)? }
+            if a.usd_dir is .Some(d) { ensure_dir(d)? }
+            if a.slit_dir is .Some(d) { ensure_dir(d)? }
+            if a.verify_dir is .Some(d) { ensure_dir(d)? }
 
             let tel = ClipTelemetry.read_mp4_window(a.input, .Some((a.from_frame, a.to_frame)))?
             let fps = tel.fps()
@@ -289,7 +381,11 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
                     .Some(dir) => .Some("$dir/${g.id}_slit.jpg"),
                     .None => .None,
                 }
-                let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), ref_i, slit_path)?
+                let verify_path: Option<str> = match a.verify_dir {
+                    .Some(dir) => .Some("$dir/${g.id}_verify.jpg"),
+                    .None => .None,
+                }
+                let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), a.from_frame, ref_i, slit_path, verify_path)?
                 let anc = build_plane_anchor(g.id, a.from_frame + ref_i, sl3, pose, g.original, g.translation, g.style)
                 let a_ms = (std.perf.now_ns() - t_a0).to_f64() / 1.0e6
                 anchor_reports.push("{\"id\":${std.json.encode(g.id)},\"seeds\":${g.seeds.len()},\"ok_frames\":${qc.ok_frames},\"ms\":${a_ms.round()},\"qc\":${std.json.encode(qc)}}")
@@ -326,6 +422,59 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let total_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
             "{\"clip\":${std.json.encode(basename(a.input))},\"frames\":$n_frames,\"anchor_count\":${scene.anchors.len()},\"decode_ms\":${dec_ms.round()},\"pyramid_ms\":${pyr_ms.round()},\"total_ms\":${total_ms.round()},\"anchors\":[${std.text.join(anchor_reports, ",")}]}"
         },
+        .Inspect(a) => {
+            ensure_parent_dir(a.output)?
+            let raw = std.sys.Fs.read(a.scene) catch {
+                std.sys.IoError { kind, .. } => fail problem("cannot read ${a.scene} ($kind)"),
+            }
+            let text = std.text.from_utf8(raw) catch {
+                _ => fail problem("${a.scene} is not valid UTF-8"),
+            }
+            let scene: TrackScene = std.json.decode(text) catch {
+                std.json.Bad { .. } => fail problem("${a.scene} is not valid track-scene/1 JSON"),
+            }
+            if scene.anchors.is_empty() { fail problem("${a.scene} has no anchors") }
+            let ai = 0u64
+            if a.id is .Some(want) {
+                let idx_opt: Option<u64> = for idx in 0..scene.anchors.len() {
+                    if scene.anchors[idx].id == want { break Option.Some(idx) }
+                } else { Option.None }
+                ai = idx_opt ?? fail problem("anchor '$want' not found in ${a.scene}")
+            }
+            let anc = scene.anchors[ai]
+            let from_f = scene.shot.clock.first_frame
+            let n = anc.derived_quads.len()
+            if n == 0 { fail problem("anchor '${anc.id}' has no frames") }
+            let fps = scene.shot.clock.fps[0].to_f64() / std.num.max(scene.shot.clock.fps[1], 1).to_f64()
+            let raw_frames = decode_luma_range(a.input, scene.shot.plate.width, scene.shot.plate.height, fps, from_f, from_f + n - 1)?
+            let pyrs: Vec<GrayPyramid> = []
+            for f in move raw_frames {
+                pyrs.push(GrayPyramid.build(scene.shot.plate.width, scene.shot.plate.height, move f))
+            }
+            let quads: Vec<Quad> = []
+            let mets: Vec<AlignMetrics> = []
+            for i in 0..n {
+                let q = anc.derived_quads[i]
+                quads.push(Quad {
+                    c: [
+                        Vec2 { x: q[0], y: q[1] }, Vec2 { x: q[2], y: q[3] },
+                        Vec2 { x: q[4], y: q[5] }, Vec2 { x: q[6], y: q[7] },
+                    ]
+                })
+                let ok = anc.status[i] != "interpolated"
+                let vis = if anc.status[i] == "measured" { 0.85 } else if anc.status[i] == "blended" { 0.35 } else { 0.0 }
+                mets.push(AlignMetrics {
+                    inlier_share: if i < anc.inlier_share.len() { anc.inlier_share[i] } else { 0.0 },
+                    ncc: if i < anc.ncc.len() { anc.ncc[i] } else { 0.0 },
+                    mad: 0.0,
+                    vis_share: vis,
+                    ok,
+                })
+            }
+            let ref_i = if anc.ref_frame >= from_f && anc.ref_frame < from_f + n { anc.ref_frame - from_f } else { n / 2 }
+            let qc = evaluate_qc(pyrs.view_of(), quads.view_of(), mets.view_of(), from_f, ref_i, .None, .Some(a.output.clone()))?
+            "{\"id\":${std.json.encode(anc.id)},\"verify_sheet\":${std.json.encode(a.output)},\"qc\":${std.json.encode(qc)}}"
+        },
         .SelfTest(_) => {
             let t0 = std.perf.now_ns()
             let (med_sl3, p95_sl3, med_slip, med_ba) = run_synthetic_conformance()?
@@ -347,7 +496,7 @@ priv struct McpCall { name: str, @std.Json(raw) arguments: str = "{}" }
 @derive(std.Json)
 priv struct McpText { r#type: str = "text", text: str }
 
-priv fn serve_mcp() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn serve_mcp() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let received = std.bytes.Bytes.new()
     while true {
         while std.bytes.find_byte_opt(received.view_of(), '\n') is .Some(end) {
@@ -382,7 +531,7 @@ priv fn serve_mcp() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
     }
 }
 
-priv fn answer_mcp(method: str, params: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { jsonrpc.RpcError } {
+priv fn answer_mcp(method: str, params: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { jsonrpc.RpcError } {
     match method {
         "initialize" => "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodshot-track\",\"version\":\"$VERSION\"},\"instructions\":${std.json.encode(MCP_INSTRUCTIONS)}}",
         "ping" => "{}",
@@ -391,14 +540,22 @@ priv fn answer_mcp(method: str, params: str) -> str needs { std.sys.Fs, std.sys.
             let call: McpCall = std.json.decode(params) catch {
                 _ => fail jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message: "invalid tool call JSON", data: .None },
             }
+            let complaint = Complaint.in_call(call.name, call.arguments)
             let tool_res = try decode_mcp_tool(call.name, call.arguments)
             let ran: std.Result<str, Problem> = match tool_res {
                 .Ok(t) => try t.run(),
                 .Err(p) => .Err(p),
             }
             match ran {
-                .Ok(txt) => "{\"content\":[${std.json.encode(McpText { text: txt })}],\"isError\":false}",
-                .Err(p) => "{\"content\":[${std.json.encode(McpText { text: p.explained() })}],\"isError\":true}",
+                .Ok(txt) => {
+                    let body = if complaint is .Some(c) { "$txt\n\n${c.record(txt, false)}" } else { txt }
+                    "{\"content\":[${std.json.encode(McpText { text: body })}],\"isError\":false}"
+                },
+                .Err(p) => {
+                    let msg = p.explained()
+                    let body = if complaint is .Some(c) { "$msg\n\n${c.record(msg, true)}" } else { msg }
+                    "{\"content\":[${std.json.encode(McpText { text: body })}],\"isError\":true}"
+                },
             }
         },
         _ => fail jsonrpc.RpcError.method_not_found_name(method),
@@ -410,16 +567,21 @@ priv fn decode_mcp_tool(name: str, args: str) -> Tool fails { Problem } {
         "telemetry" => .Telemetry(std.json.decode<TelemetryArgs>(args) catch { _ => fail problem("invalid telemetry arguments") }),
         "track_plane" => .TrackPlane(std.json.decode<TrackPlaneArgs>(args) catch { _ => fail problem("invalid track_plane arguments") }),
         "track_batch" => .TrackBatch(std.json.decode<TrackBatchArgs>(args) catch { _ => fail problem("invalid track_batch arguments") }),
+        "inspect" => .Inspect(std.json.decode<InspectArgs>(args) catch { _ => fail problem("invalid inspect arguments") }),
         "self_test" => .SelfTest(std.json.decode<SelfTestArgs>(args) catch { _ => fail problem("invalid self_test arguments") }),
         _ => fail problem("unknown tool '$name'"),
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
+    let complaint = Complaint.in_command(args.view_of())
     let tool = cli.parse_versioned<Tool>("bloodshot-track", VERSION, args) catch {
-        usage => return cli.report(usage),
+        usage => {
+            if complaint is .Some(c) { std.sys.Stdio.eprintln(c.record(cli.show(usage.clone()), true)) }
+            return cli.report(usage)
+        },
     }
     if tool is .Mcp {
         serve_mcp() catch { std.sys.IoError { .. } => return 1 }
@@ -427,11 +589,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
     }
     match try tool.run() {
         .Ok(out) => {
+            if complaint is .Some(c) { std.sys.Stdio.eprintln(c.record(out, false)) }
             std.sys.Stdio.write_out("$out\n") catch { std.sys.IoError { .. } => return 1 }
             0
         },
         .Err(p) => {
-            std.sys.Stdio.eprintln("bloodshot-track: ${p.explained()}")
+            let msg = p.explained()
+            if complaint is .Some(c) { std.sys.Stdio.eprintln(c.record(msg, true)) }
+            std.sys.Stdio.eprintln("bloodshot-track: $msg")
             if p.is_ours { 1 } else { 2 }
         },
     }

@@ -21,6 +21,7 @@ pub struct ObserveRecord {
 pub struct SeedSighting {
     pub frame: u64
     pub quad: Quad
+    pub is_axis_box: bool = false
 }
 
 pub struct AnchorSeedGroup {
@@ -31,29 +32,29 @@ pub struct AnchorSeedGroup {
     pub style: Option<str> = .None
 }
 
-priv fn quad_from_record(rec: ObserveRecord) -> Option<Quad> {
+priv fn quad_from_record(rec: ObserveRecord) -> Option<(Quad, bool)> {
     if rec.quad_px is .Some(q) {
         if q.len() == 8 {
-            return .Some(Quad {
+            return .Some((Quad {
                 c: [
                     Vec2 { x: q[0], y: q[1] },
                     Vec2 { x: q[2], y: q[3] },
                     Vec2 { x: q[4], y: q[5] },
                     Vec2 { x: q[6], y: q[7] },
                 ]
-            })
+            }, false))
         }
     }
     if rec.box_px is .Some(b) {
         if b.len() == 4 && b[2] > b[0] && b[3] > b[1] {
-            return .Some(Quad {
+            return .Some((Quad {
                 c: [
                     Vec2 { x: b[0], y: b[1] },
                     Vec2 { x: b[2], y: b[1] },
                     Vec2 { x: b[2], y: b[3] },
                     Vec2 { x: b[0], y: b[3] },
                 ]
-            })
+            }, true))
         }
     }
     .None
@@ -85,7 +86,7 @@ pub fn parse_observe_jsonl(
         let rec: ObserveRecord = std.json.decode(line) catch { std.json.Bad { .. } => continue }
         let Some(frame) = rec.frame else { continue }
         if frame < from_frame || frame > to_frame { continue }
-        let Some(quad) = quad_from_record(rec) else { continue }
+        let Some((quad, is_axis_box)) = quad_from_record(rec) else { continue }
         let id = match rec.surface_id {
             .Some(sid) => if sid.trim().is_empty() { "anchor_$line_no" } else { sid.trim().clone() },
             .None => "anchor_$line_no",
@@ -106,7 +107,7 @@ pub fn parse_observe_jsonl(
         }
         match found_idx {
             .Some(gi) => {
-                groups[gi].seeds.push(SeedSighting { frame, quad })
+                groups[gi].seeds.push(SeedSighting { frame, quad, is_axis_box })
                 if groups[gi].original is .None { groups[gi].original = rec.original }
                 if groups[gi].translation is .None { groups[gi].translation = rec.translation }
                 if groups[gi].style is .None { groups[gi].style = rec.style }
@@ -114,7 +115,7 @@ pub fn parse_observe_jsonl(
             .None => {
                 groups.push(AnchorSeedGroup {
                     id,
-                    seeds: [SeedSighting { frame, quad }],
+                    seeds: [SeedSighting { frame, quad, is_axis_box }],
                     original: rec.original,
                     translation: rec.translation,
                     style: rec.style,

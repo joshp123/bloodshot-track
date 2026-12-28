@@ -2,43 +2,331 @@
 /// and built-in synthetic 4K ground-truth conformance tests.
 namespace bloodshot_track
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct QcSummary {
     pub frame_count: u64
     pub ok_frames: u64
+    pub visible_span: Vec<u64>
+    pub interior_drops: u64
+    pub offscreen_frames: u64
+    pub measured_ranges: Vec<Vec<u64>>
+    pub interpolated_ranges: Vec<Vec<u64>>
+    pub worst_frames: Vec<u64>
+    pub verify_frames: Vec<u64>
     pub jerk_p95_px: f64
     pub jerk_max_px: f64
     pub temp_mad_luma: f64
     pub step_mad_luma: f64
+    pub hints: Vec<str>
     pub passed: bool
 }
 
-/// Evaluates frame-granularity lock metrics and optionally renders a stabilized x-t slit-scan JPEG
-/// (top, mid, bot horizontal slices stacked over time with green corner rails).
+priv fn collect_ranges(flags: [bool], from_frame: u64, want: bool) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let i = 0u64
+    let n = flags.len()
+    while i < n {
+        if flags[i] == want {
+            let start = i
+            while i + 1 < n && flags[i + 1] == want { i += 1 }
+            out.push([from_frame + start, from_frame + i])
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn draw_px_clipped(
+    mut rgb: Vec<u8>, w: u64, h: u64,
+    x: i64, y: i64,
+    min_x: i64, min_y: i64, max_x: i64, max_y: i64,
+    r: u8, g: u8, b: u8,
+) {
+    if x < min_x || y < min_y || x >= max_x || y >= max_y { return }
+    if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() { return }
+    let at = (y.to_u64() * w + x.to_u64()) * 4
+    rgb[at] = r
+    rgb[at + 1] = g
+    rgb[at + 2] = b
+    rgb[at + 3] = 255
+}
+
+priv fn draw_thick_line(
+    mut rgb: Vec<u8>, w: u64, h: u64,
+    a: Vec2, b: Vec2,
+    min_x: i64, min_y: i64, max_x: i64, max_y: i64,
+    r: u8, g: u8, bl: u8,
+) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, 2000.0).to_u64()
+    for s in 0..=steps {
+        let t = s.to_f64() / steps.to_f64()
+        let cx = (a.x + dx * t).round().to_i64()
+        let cy = (a.y + dy * t).round().to_i64()
+        for oy in -1i64..=1i64 {
+            for ox in -1i64..=1i64 {
+                draw_px_clipped(mut rgb, w, h, cx + ox, cy + oy, min_x, min_y, max_x, max_y, r, g, bl)
+            }
+        }
+    }
+}
+
+priv fn glyph_5x7(ch: u8) -> [u8; 7] {
+    match ch {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+priv fn draw_label(
+    mut rgb: Vec<u8>, w: u64, h: u64,
+    x0: i64, y0: i64, text: str, scale: i64,
+    r: u8, g: u8, b: u8,
+) {
+    let bytes: [u8] = text
+    let cx = x0
+    for bi in 0..bytes.len() {
+        let rows = glyph_5x7(bytes[bi])
+        for ry in 0..7u64 {
+            let bits = rows[ry]
+            for rx in 0..5u64 {
+                if ((bits >> (4 - rx).to_u8()) & 1u8) != 0u8 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            draw_px_clipped(mut rgb, w, h, cx + rx.to_i64() * scale + sx, y0 + ry.to_i64() * scale + sy, 0, 0, w.to_i64(), h.to_i64(), r, g, b)
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * scale
+    }
+}
+
+/// Renders a 3x2 visual verification contact sheet JPEG (entry, Q1, ref, worst/drop, Q3, exit)
+/// with bitmap frame/role HUD labels and colour-coded quad borders (green=measured, amber=blended,
+/// red=interpolated). Returns the 6 source frame indices rendered.
+pub fn render_verify_sheet(
+    out_path: str,
+    pyrs: [GrayPyramid],
+    quads: [Quad],
+    statuses: [str],
+    from_frame: u64,
+    ref_i: u64,
+    first_ok: u64,
+    last_ok: u64,
+    worst_i: u64,
+) -> Vec<u64> needs { std.sys.Fs } fails { Problem } {
+    let n = pyrs.len()
+    if n == 0 { fail problem("no frames for verify sheet") }
+    let span = if last_ok > first_ok { last_ok - first_ok } else { 0 }
+    let picks: [u64; 6] = [
+        first_ok,
+        std.num.min(first_ok + span / 4, n - 1),
+        std.num.min(ref_i, n - 1),
+        std.num.min(worst_i, n - 1),
+        std.num.min(first_ok + (span * 3) / 4, n - 1),
+        std.num.min(last_ok, n - 1),
+    ]
+    let roles = ["ENTRY", "Q1", "REF", "WORST", "Q3", "EXIT"]
+    let tw = 420u64
+    let th = 300u64
+    let gap = 6u64
+    let cols = 3u64
+    let rows = 2u64
+    let out_w = cols * tw + (cols - 1) * gap
+    let out_h = rows * th + (rows - 1) * gap
+    let rgb: Vec<u8> = [20u8 for _ in 0..out_w * out_h * 4]
+    for p in 0..(out_w * out_h) { rgb[p * 4 + 3] = 255 }
+    let rendered: Vec<u64> = []
+
+    for ti in 0..6u64 {
+        let fi = picks[ti]
+        let src_f = from_frame + fi
+        rendered.push(src_f)
+        let img = pyrs[fi].levels[0]
+        let q = quads[fi]
+        let min_x = q.c[0].x.min(q.c[1].x).min(q.c[2].x).min(q.c[3].x)
+        let max_x = q.c[0].x.max(q.c[1].x).max(q.c[2].x).max(q.c[3].x)
+        let min_y = q.c[0].y.min(q.c[1].y).min(q.c[2].y).min(q.c[3].y)
+        let max_y = q.c[0].y.max(q.c[1].y).max(q.c[2].y).max(q.c[3].y)
+        let bw = (max_x - min_x).max(64.0)
+        let bh = (max_y - min_y).max(48.0)
+        let cx = 0.5 * (min_x + max_x)
+        let cy = 0.5 * (min_y + max_y)
+        let aspect = tw.to_f64() / th.to_f64()
+        let cw = (bw * 1.7).max(bh * 1.7 * aspect).clamp(160.0, img.w.to_f64())
+        let ch = (cw / aspect).clamp(120.0, img.h.to_f64())
+        let x0 = (cx - cw * 0.5).clamp(0.0, (img.w.to_f64() - cw).max(0.0))
+        let y0 = (cy - ch * 0.5).clamp(0.0, (img.h.to_f64() - ch).max(0.0))
+
+        let ox = (ti % cols) * (tw + gap)
+        let oy = (ti / cols) * (th + gap)
+        for dy in 0..th {
+            let sy = y0 + (dy.to_f64() + 0.5) * (ch / th.to_f64())
+            for dx in 0..tw {
+                let sx = x0 + (dx.to_f64() + 0.5) * (cw / tw.to_f64())
+                let (v, ok) = sample_bilinear(img, sx, sy)
+                let g = if ok { v.clamp(0.0, 255.0).to_u8() } else { 18u8 }
+                let at = ((oy + dy) * out_w + (ox + dx)) * 4
+                rgb[at] = g
+                rgb[at + 1] = g
+                rgb[at + 2] = g
+                rgb[at + 3] = 255
+            }
+        }
+        let st = statuses[fi]
+        let (cr, cg, cb) = if st == "measured" {
+            (40u8, 235u8, 90u8)
+        } else if st == "blended" {
+            (255u8, 190u8, 30u8)
+        } else {
+            (245u8, 65u8, 65u8)
+        }
+        // Top status bar (6 px) + dark HUD strip (22 px) with crisp bitmap label
+        for dy in 0..6u64 {
+            for dx in 0..tw {
+                let at = ((oy + dy) * out_w + (ox + dx)) * 4
+                rgb[at] = cr; rgb[at + 1] = cg; rgb[at + 2] = cb; rgb[at + 3] = 255
+            }
+        }
+        for dy in 6..28u64 {
+            for dx in 0..tw {
+                let at = ((oy + dy) * out_w + (ox + dx)) * 4
+                rgb[at] = 16; rgb[at + 1] = 18; rgb[at + 2] = 20; rgb[at + 3] = 255
+            }
+        }
+        draw_label(mut rgb, out_w, out_h, ox.to_i64() + 8, oy.to_i64() + 10, "${roles[ti]} F$src_f", 2, cr, cg, cb)
+        // Project quad into tile coordinates and draw border + corner markers clipped to tile
+        let tc = [Vec2 { x: 0.0, y: 0.0 }; 4]
+        for k in 0..4u64 {
+            tc[k] = Vec2 {
+                x: ox.to_f64() + (q.c[k].x - x0) * (tw.to_f64() / cw),
+                y: oy.to_f64() + (q.c[k].y - y0) * (th.to_f64() / ch),
+            }
+        }
+        let tx0 = ox.to_i64()
+        let ty0 = oy.to_i64() + 28
+        let tx1 = (ox + tw).to_i64()
+        let ty1 = (oy + th).to_i64()
+        for k in 0..4u64 {
+            let k2 = (k + 1) % 4
+            draw_thick_line(mut rgb, out_w, out_h, tc[k], tc[k2], tx0, ty0, tx1, ty1, cr, cg, cb)
+        }
+        for k in 0..4u64 {
+            let px = tc[k].x.round().to_i64()
+            let py = tc[k].y.round().to_i64()
+            for dy in -4i64..=4i64 {
+                for dx in -4i64..=4i64 {
+                    draw_px_clipped(mut rgb, out_w, out_h, px + dx, py + dy, tx0, ty0, tx1, ty1, 255u8, 255u8, 255u8)
+                }
+            }
+        }
+    }
+    let out_img = image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: rgb }
+    let jpg = image.jpeg_encode(out_img, 90) catch { _ => fail problem("failed to encode verify sheet JPEG") }
+    std.sys.Fs.write(out_path, jpg) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot write verify sheet $out_path ($kind)"),
+    }
+    rendered
+}
+
+/// Evaluates honest visibility-aware frame-granularity lock metrics and optionally renders
+/// a stabilized x-t slit-scan JPEG and/or a 3x2 visual verification contact sheet JPEG.
 pub fn evaluate_qc(
     pyrs: [GrayPyramid],
     quads: [Quad],
     metrics: [AlignMetrics],
+    from_frame: u64,
     ref_i: u64,
     slit_jpeg_path: Option<str>,
+    verify_jpeg_path: Option<str>,
 ) -> QcSummary needs { std.sys.Fs } fails { Problem } {
     let n = quads.len()
+    let ok_flags: Vec<bool> = [metrics[i].ok for i in 0..n]
     let ok_frames = 0u64
-    for i in 0..n { if metrics[i].ok { ok_frames += 1 } }
+    let first_ok = n
+    let last_ok = 0u64
+    for i in 0..n {
+        if ok_flags[i] {
+            ok_frames += 1
+            if first_ok == n { first_ok = i }
+            last_ok = i
+        }
+    }
+    let has_vis = ok_frames > 0
+    let vis_first = if has_vis { first_ok } else { 0 }
+    let vis_last = if has_vis { last_ok } else { 0 }
+    let vis_len = if has_vis { vis_last - vis_first + 1 } else { 0 }
+    let interior_drops = if vis_len >= ok_frames { vis_len - ok_frames } else { 0 }
+    let offscreen_frames = if n >= vis_len { n - vis_len } else { 0 }
 
-    // 2nd-difference corner jerk on consecutive visibly tracked frames
+    // 2nd-difference corner jerk inside the visible span + track top worst frames
     let jerks: Vec<f64> = []
-    if n >= 3 {
-        for i in 1..(n - 1) {
-            if !metrics[i - 1].ok || !metrics[i].ok || !metrics[i + 1].ok { continue }
+    let frame_jerks: Vec<(u64, f64)> = []
+    if n >= 3 && has_vis {
+        let j0 = std.num.max(1, vis_first)
+        let j1 = std.num.min(n - 1, vis_last)
+        for i in j0..j1 {
+            let max_c = 0.0
             for k in 0..4u64 {
                 let d2 = quads[i + 1].c[k].minus(quads[i].c[k].scaled(2.0)).plus(quads[i - 1].c[k]).length()
-                jerks.push(d2)
+                if ok_flags[i - 1] && ok_flags[i] && ok_flags[i + 1] { jerks.push(d2) }
+                if d2 > max_c { max_c = d2 }
             }
+            frame_jerks.push((i, max_c))
         }
     }
     let jerk_p95 = if jerks.is_empty() { 0.0 } else { percentile_f64(jerks.view_of(), 95.0) }
     let jerk_max = if jerks.is_empty() { 0.0 } else { percentile_f64(jerks.view_of(), 100.0) }
+
+    // Pick top 5 worst frames inside visible span
+    for i in 1..frame_jerks.len() {
+        let key = frame_jerks[i]
+        let j = i
+        while j > 0 && frame_jerks[j - 1].1 < key.1 {
+            frame_jerks[j] = frame_jerks[j - 1]
+            j -= 1
+        }
+        frame_jerks[j] = key
+    }
+    let worst_frames: Vec<u64> = []
+    let worst_i = ref_i
+    if !frame_jerks.is_empty() { worst_i = frame_jerks[0].0 }
+    for k in 0..std.num.min(5, frame_jerks.len()) {
+        worst_frames.push(from_frame + frame_jerks[k].0)
+    }
 
     // Rectify every frame onto canonical box for temporal consistency & slit-scan
     let (w0, h0) = quads[ref_i].size()
@@ -70,27 +358,29 @@ pub fn evaluate_qc(
         }
     }
 
-    // Temporal MAD vs ref frame & 1-frame step MAD inside the sign interior
+    // Temporal MAD vs ref frame & 1-frame step MAD inside the visible span
     let ref_p = rect_patches[ref_i]
     let temp_mads: Vec<f64> = []
     let step_mads: Vec<f64> = []
-    for i in 0..n {
-        let diffs: Vec<f64> = []
-        let sdiffs: Vec<f64> = []
-        for y in m..(m + rh) {
-            let row = y * tw
-            for x in m..(m + rw) {
-                let idx = row + x
-                if rect_masks[i][idx] && rect_masks[ref_i][idx] {
-                    diffs.push((rect_patches[i][idx] - ref_p[idx]).abs())
-                }
-                if i > 0 && rect_masks[i][idx] && rect_masks[i - 1][idx] {
-                    sdiffs.push((rect_patches[i][idx] - rect_patches[i - 1][idx]).abs())
+    if has_vis {
+        for i in vis_first..=vis_last {
+            let diffs: Vec<f64> = []
+            let sdiffs: Vec<f64> = []
+            for y in m..(m + rh) {
+                let row = y * tw
+                for x in m..(m + rw) {
+                    let idx = row + x
+                    if rect_masks[i][idx] && rect_masks[ref_i][idx] {
+                        diffs.push((rect_patches[i][idx] - ref_p[idx]).abs())
+                    }
+                    if i > vis_first && rect_masks[i][idx] && rect_masks[i - 1][idx] {
+                        sdiffs.push((rect_patches[i][idx] - rect_patches[i - 1][idx]).abs())
+                    }
                 }
             }
+            if !diffs.is_empty() { temp_mads.push(median_f64(diffs.view_of())) }
+            if !sdiffs.is_empty() { step_mads.push(median_f64(sdiffs.view_of())) }
         }
-        if !diffs.is_empty() { temp_mads.push(median_f64(diffs.view_of())) }
-        if !sdiffs.is_empty() { step_mads.push(median_f64(sdiffs.view_of())) }
     }
     let temp_mad = if temp_mads.is_empty() { 99.0 } else { median_f64(temp_mads.view_of()) }
     let step_mad = if step_mads.is_empty() { 99.0 } else { median_f64(step_mads.view_of()) }
@@ -98,15 +388,56 @@ pub fn evaluate_qc(
     if slit_jpeg_path is .Some(out_path) {
         write_slit_scan(out_path, rect_patches, tw, th, m, rw, rh)?
     }
+    let verify_frames: Vec<u64> = []
+    if verify_jpeg_path is .Some(v_path) {
+        let statuses: Vec<str> = []
+        for i in 0..n {
+            let met = metrics[i]
+            let st = if met.ok && met.vis_share >= 0.45 && met.ncc >= 0.60 {
+                "measured"
+            } else if met.ok {
+                "blended"
+            } else {
+                "interpolated"
+            }
+            statuses.push(st.clone())
+        }
+        verify_frames = render_verify_sheet(v_path, pyrs, quads, statuses.view_of(), from_frame, ref_i, vis_first, vis_last, worst_i)?
+    }
 
+    let measured_ranges = collect_ranges(ok_flags.view_of(), from_frame, true)
+    let interpolated_ranges = collect_ranges(ok_flags.view_of(), from_frame, false)
+    let hints: Vec<str> = []
+    if ok_frames < 10 {
+        hints.push("fewer than 10 frames locked; check that --quad sits tightly on textured sign corners at --ref-frame")
+    }
+    if interior_drops > 0 {
+        hints.push("$interior_drops interior frame(s) were bridged by 6-DoF BA; inspect worst_frames or add a second sighting with --seeds")
+    }
+    if offscreen_frames > 0 {
+        hints.push("$offscreen_frames leading/trailing frame(s) sit outside the visible sign span [${from_frame + vis_first}..${from_frame + vis_last}]; trim to visible_span when rendering")
+    }
+    if jerk_p95 >= 4.5 {
+        hints.push("jerk_p95_px is elevated (${(jerk_p95 * 100.0).round() / 100.0} px); open the verify sheet around worst_frames")
+    }
+
+    let passed = ok_frames >= 10 && interior_drops * 10 <= std.num.max(vis_len, 1) * 2 && jerk_p95 < 4.5 && step_mad < 8.0
     QcSummary {
         frame_count: n,
         ok_frames,
+        visible_span: if has_vis { [from_frame + vis_first, from_frame + vis_last] } else { [] },
+        interior_drops,
+        offscreen_frames,
+        measured_ranges,
+        interpolated_ranges,
+        worst_frames,
+        verify_frames,
         jerk_p95_px: (jerk_p95 * 100.0).round() / 100.0,
         jerk_max_px: (jerk_max * 100.0).round() / 100.0,
         temp_mad_luma: (temp_mad * 100.0).round() / 100.0,
         step_mad_luma: (step_mad * 100.0).round() / 100.0,
-        passed: ok_frames * 5 >= n * 3 && step_mad < 8.0,
+        hints,
+        passed,
     }
 }
 

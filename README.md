@@ -30,14 +30,15 @@ blood build bloodshot_track.main --release --opt 3 -o build/bloodshot-track
 ./build/bloodshot-track track-plane clip.mp4 \
   --id sign_01 \
   --from-frame 304 --to-frame 424 --ref-frame 360 \
-  --quad "1420,980,1860,975,1865,1140,1418,1142" \
-  -o sign_01.scene.json \
-  --fusion-out sign_01.setting \
-  --usd-out sign_01.usda \
-  --slit-out sign_01_slit.jpg
+  --box "1420,980,1865,1142" \
+  -o out/sign_01.scene.json \
+  --fusion-out out/sign_01.setting \
+  --usd-out out/sign_01.usda \
+  --slit-out out/sign_01_slit.jpg \
+  --verify-out out/sign_01_verify.jpg
 ```
 
-Pass `--seeds "frame:x0,y0,...;frame2:..."` to re-acquire across full occlusions or pan-outs.
+Use `--quad "x0,y0,x1,y1,x2,y2,x3,y3"` for tight perspective corners or `--box "x0,y0,x1,y1"` for axis-aligned VLM boxes (outer corner wedges are automatically downweighted). Pass `--seeds "frame:x0,y0,...;frame2:..."` to re-acquire across full occlusions. Output parent directories are created automatically.
 
 ### Single-decode batch tracking from `observe.jsonl`
 
@@ -47,9 +48,20 @@ Decode a clip span once and track every planar sighting grouped by `surface_id` 
 ./build/bloodshot-track track-batch clip.mp4 \
   --observe observe.jsonl \
   --from-frame 304 --to-frame 424 \
-  -o shot.scene.json \
-  --fusion-dir out/fusion --usd-dir out/usd --slit-dir out/slits
+  -o out/shot.scene.json \
+  --fusion-dir out/fusion --usd-dir out/usd \
+  --slit-dir out/slits --verify-dir out/verify
 ```
+
+### Visual verification (`inspect`) and agent friction reporting
+
+Render a labelled 3x2 visual verification contact sheet (`ENTRY`, `Q1`, `REF`, `WORST`, `Q3`, `EXIT` with green/amber/red quad overlays) for any saved `track-scene/1`:
+
+```sh
+./build/bloodshot-track inspect clip.mp4 --scene out/shot.scene.json -o out/verify.jpg
+```
+
+Every CLI and MCP command accepts `--complaints "..."` (`"complaints": "..."` in MCP) to log tool friction to `$BLOODSHOT_TRACK_COMPLAINTS` or return a privacy-scrubbed prefilled GitHub issue URL.
 
 ### Run as an MCP server
 
@@ -57,7 +69,7 @@ Decode a clip span once and track every planar sighting grouped by `surface_id` 
 ./build/bloodshot-track mcp
 ```
 
-Tools (`telemetry`, `track_plane`, `track_batch`, `self_test`) share one compile-time Blood struct definition so CLI flags and MCP JSON schemas never drift.
+Tools (`telemetry`, `track_plane`, `track_batch`, `inspect`, `self_test`) share one compile-time Blood struct definition so CLI flags and MCP JSON schemas never drift.
 
 ## `track-scene/1` Contract
 
