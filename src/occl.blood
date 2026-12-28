@@ -1,0 +1,356 @@
+/// Native Apple Silicon Occlusion Prep (`bloodshot-track occlude`):
+///   1. Hardware 4K VideoToolbox ROI decode via `AVAssetReader` (zero ffmpeg subprocess, zero PNGs)
+///   2. CoreML `EdgeTAM v1.2` on Apple Neural Engine (Apache-2.0, binary 0/1 seed mask, `object_score > 0` gate)
+///   3. Metal GPU edge refiner: temporal-median clean plate `B_can`, eroded pure-core Gaussian `F_local`,
+///      closed-form linear-RGB `W_cf`, symmetric foreground + shift-tolerant 7x7 bright-glyph guard,
+///      5x5 joint-bilateral polish, and planar `(W_full, F_half)` packer
+///   4. Pure-Blood SIMD `pkg/lz4` `.bsoc` v2 encoding with zero-byte clear frames!
+namespace bloodshot_track
+
+extern service OcclHost {
+    fn decode_roi_rgba8(
+        path: [u8],
+        fps: f64,
+        from_frame: u64,
+        n_frames: u64,
+        roi_x: i32, roi_y: i32, roi_w: i32, roi_h: i32,
+        mut out_rgba: [u8],
+    ) -> i32 = "bs_occl_decode_roi_rgba8"
+
+    fn run_edgetam(
+        models_dir: [u8],
+        frames_rgba: [u8],
+        n_frames: u64,
+        roi_w: i32, roi_h: i32,
+        seed_idx: u64,
+        seed_quad: [f32],
+        mut out_masks: [u8],
+    ) -> i32 = "bs_occl_run_edgetam"
+
+    fn refine_sign_metal(
+        frames_rgba: [u8],
+        masks_u8: [u8],
+        n_frames: u64,
+        roi_w: i32, roi_h: i32,
+        h_inv_roi_all: [f32],
+        tile_boxes: [i32],
+        tile_offsets: [u64],
+        mut out_planar_buf: [u8],
+        mut out_has_fg: [u8],
+    ) -> i32 = "bs_occl_refine_sign_metal"
+}
+
+@derive(std.Json)
+pub struct OccludeReport {
+    pub frames: u64
+    pub occluded_frames: u64
+    pub clear_frames: u64
+    pub roi: Vec<i32>
+    pub seed_frame: u64
+    pub decode_ms: f64
+    pub edgetam_ms: f64
+    pub metal_refine_ms: f64
+    pub lz4_write_ms: f64
+    pub total_ms: f64
+    pub bsoc_bytes: u64
+    pub raw_planar_bytes: u64
+    pub compression_ratio: f64
+    pub output: str
+}
+
+priv fn parse_quads_csv_window(
+    text: str,
+    csv_offset: u64,
+    n_frames: u64,
+) -> Vec<Quad> fails { Problem } {
+    let lines: Vec<str> = []
+    for raw_line in text.lines() {
+        let t = raw_line.trim()
+        if !t.is_empty() { lines.push(t.clone()) }
+    }
+    if csv_offset + n_frames > lines.len() {
+        fail problem("quads_csv has ${lines.len()} rows, need ${csv_offset + n_frames}")
+    }
+    let out: Vec<Quad> = []
+    for i in 0..n_frames {
+        let parts = lines[csv_offset + i].split(",")
+        if parts.len() < 8 { fail problem("quads_csv row ${csv_offset + i} has < 8 columns") }
+        let start_col = parts.len() - 8
+        let v = [0.0f64; 8]
+        for k in 0..8u64 {
+            v[k] = (try std.num.parse_f64(parts[start_col + k].trim())).ok() ?? fail problem("bad float in quads_csv row ${csv_offset + i}")
+        }
+        out.push(Quad {
+            c: [
+                Vec2 { x: v[0], y: v[1] },
+                Vec2 { x: v[2], y: v[3] },
+                Vec2 { x: v[4], y: v[5] },
+                Vec2 { x: v[6], y: v[7] },
+            ]
+        })
+    }
+    out
+}
+
+/// Runs native Apple Silicon occlusion prep and writes a compact LZ4 `.bsoc` v2 cache.
+pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost } fails { Problem } {
+    let t_total0 = std.perf.now_ns()
+    ensure_parent_dir(a.output)?
+
+    // Read MP4 header metadata (width, height, fps) in O(1) without parsing full-clip DJI streams!
+    let tel = ClipTelemetry.read_mp4_window(a.input, .Some((0u64, 0u64)))?
+    let src_w = tel.width.to_i32()
+    let src_h = tel.height.to_i32()
+    let fps = tel.fps()
+
+    let quads: Vec<Quad> = []
+    let from_f: u64 = 0
+    let default_seed_i: u64 = 0
+
+    if a.scene is .Some(scene_path) {
+        let raw = std.sys.Fs.read(scene_path) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot read $scene_path ($kind)"),
+        }
+        let txt = std.text.from_utf8(raw) catch { _ => fail problem("$scene_path is not valid UTF-8") }
+        let scene: TrackScene = std.json.decode(txt) catch {
+            std.json.Bad { .. } => fail problem("$scene_path is not valid track-scene/1 JSON"),
+        }
+        if scene.anchors.is_empty() { fail problem("$scene_path has no anchors") }
+        let ai = 0u64
+        if a.id is .Some(want) {
+            let idx_opt: Option<u64> = for idx in 0..scene.anchors.len() {
+                if scene.anchors[idx].id == want { break Option.Some(idx) }
+            } else { Option.None }
+            ai = idx_opt ?? fail problem("anchor '$want' not found in $scene_path")
+        }
+        let anc = scene.anchors[ai]
+        from_f = scene.shot.clock.first_frame
+        for q in anc.derived_quads {
+            if q.len() < 8 { fail problem("anchor '${anc.id}' quad has < 8 floats") }
+            quads.push(Quad {
+                c: [
+                    Vec2 { x: q[0], y: q[1] }, Vec2 { x: q[2], y: q[3] },
+                    Vec2 { x: q[4], y: q[5] }, Vec2 { x: q[6], y: q[7] },
+                ]
+            })
+        }
+        default_seed_i = if anc.ref_frame >= from_f && anc.ref_frame < from_f + quads.len() {
+            anc.ref_frame - from_f
+        } else {
+            quads.len() / 2
+        }
+    } else if a.quads_csv is .Some(csv_path) {
+        let f0 = a.from_frame ?? fail problem("--quads-csv requires --from-frame and --to-frame")
+        let f1 = a.to_frame ?? fail problem("--quads-csv requires --from-frame and --to-frame")
+        if f1 < f0 { fail problem("to_frame ($f1) < from_frame ($f0)") }
+        let raw = std.sys.Fs.read(csv_path) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot read $csv_path ($kind)"),
+        }
+        let txt = std.text.from_utf8(raw) catch { _ => fail problem("$csv_path is not valid UTF-8") }
+        from_f = f0
+        quads = parse_quads_csv_window(txt, a.csv_offset, f1 - f0 + 1)?
+        default_seed_i = quads.len() - 1
+    } else {
+        fail problem("provide --scene <track-scene.json> or --quads-csv <corners.csv>")
+    }
+
+    let n_frames = quads.len()
+    if n_frames == 0 { fail problem("zero tracked frames") }
+    let seed_i = match a.seed_frame {
+        .Some(sf) => {
+            if sf < from_f || sf >= from_f + n_frames {
+                fail problem("seed_frame ($sf) outside [${from_f}..${from_f + n_frames - 1}]")
+            }
+            sf - from_f
+        },
+        .None => default_seed_i,
+    }
+
+    // Compute compact motion-envelope ROI around all tracked quads (+160 px context for EdgeTAM)
+    let min_x = src_w.to_f64()
+    let min_y = src_h.to_f64()
+    let max_x = 0.0
+    let max_y = 0.0
+    for i in 0..n_frames {
+        let q = quads[i]
+        for k in 0..4u64 {
+            if q.c[k].x < min_x { min_x = q.c[k].x }
+            if q.c[k].y < min_y { min_y = q.c[k].y }
+            if q.c[k].x > max_x { max_x = q.c[k].x }
+            if q.c[k].y > max_y { max_y = q.c[k].y }
+        }
+    }
+    let pad = a.context_pad.to_i32()
+    let rx0 = (std.num.max(0i32, min_x.floor().to_i32() - pad) / 2i32) * 2i32
+    let ry0 = (std.num.max(0i32, min_y.floor().to_i32() - pad) / 2i32) * 2i32
+    let rx1 = std.num.min(src_w, ((max_x.ceil().to_i32() + pad + 1i32) / 2i32) * 2i32)
+    let ry1 = std.num.min(src_h, ((max_y.ceil().to_i32() + pad + 1i32) / 2i32) * 2i32)
+    let roi_w = std.num.max(64i32, rx1 - rx0)
+    let roi_h = std.num.max(64i32, ry1 - ry0)
+
+    // 1. Hardware 4K ROI decode via AVAssetReader (VideoToolbox)
+    let t_dec0 = std.perf.now_ns()
+    let frame_rgba_bytes = roi_w.to_u64() * roi_h.to_u64() * 4
+    let frames_rgba: Vec<u8> = Vec.filled<u8>(n_frames * frame_rgba_bytes, 0u8)
+    let rc_dec = OcclHost.decode_roi_rgba8(
+        std.bytes.of_str(a.input), fps, from_f, n_frames,
+        rx0, ry0, roi_w, roi_h, mut frames_rgba,
+    )
+    if rc_dec != 0i32 { fail problem("AVAssetReader ROI decode failed (code $rc_dec)") }
+    let dec_ms = (std.perf.now_ns() - t_dec0).to_f64() / 1.0e6
+
+    // 2. CoreML EdgeTAM v1.2 ANE surface-seeded visibility propagation
+    let t_etam0 = std.perf.now_ns()
+    let sq = quads[seed_i]
+    let seed_quad_roi: Vec<f32> = [
+        (sq.c[0].x - rx0.to_f64()).to_f32(), (sq.c[0].y - ry0.to_f64()).to_f32(),
+        (sq.c[1].x - rx0.to_f64()).to_f32(), (sq.c[1].y - ry0.to_f64()).to_f32(),
+        (sq.c[2].x - rx0.to_f64()).to_f32(), (sq.c[2].y - ry0.to_f64()).to_f32(),
+        (sq.c[3].x - rx0.to_f64()).to_f32(), (sq.c[3].y - ry0.to_f64()).to_f32(),
+    ]
+    let masks_u8: Vec<u8> = Vec.filled<u8>(n_frames * roi_w.to_u64() * roi_h.to_u64(), 0u8)
+    let rc_etam = OcclHost.run_edgetam(
+        std.bytes.of_str(a.models_dir),
+        frames_rgba.view_of(), n_frames, roi_w, roi_h,
+        seed_i, seed_quad_roi.view_of(), mut masks_u8,
+    )
+    if rc_etam != 0i32 { fail problem("CoreML EdgeTAM failed (code $rc_etam) — check --models-dir") }
+    let etam_ms = (std.perf.now_ns() - t_etam0).to_f64() / 1.0e6
+
+    // 3. Prepare per-frame tight sign tile boxes + homographies, run Metal GPU edge refiner
+    let t_met0 = std.perf.now_ns()
+    let h_inv_uhd: Vec<[f32; 9]> = []
+    let h_inv_roi_flat: Vec<f32> = []
+    let tile_boxes: Vec<i32> = []
+    let tile_offsets: Vec<u64> = []
+    let tile_lens: Vec<u64> = []
+    let total_planar_cap: u64 = 0
+
+    for i in 0..n_frames {
+        let q_uhd = quads[i]
+        let q_roi = Quad {
+            c: [
+                Vec2 { x: q_uhd.c[0].x - rx0.to_f64(), y: q_uhd.c[0].y - ry0.to_f64() },
+                Vec2 { x: q_uhd.c[1].x - rx0.to_f64(), y: q_uhd.c[1].y - ry0.to_f64() },
+                Vec2 { x: q_uhd.c[2].x - rx0.to_f64(), y: q_uhd.c[2].y - ry0.to_f64() },
+                Vec2 { x: q_uhd.c[3].x - rx0.to_f64(), y: q_uhd.c[3].y - ry0.to_f64() },
+            ]
+        }
+        let hu = quad_to_h_inv_f32(q_uhd) ?? [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        let hr = quad_to_h_inv_f32(q_roi) ?? [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        h_inv_uhd.push(hu)
+        for k in 0..9u64 { h_inv_roi_flat.push(hr[k]) }
+
+        let qmin_x = roi_w.to_f64()
+        let qmin_y = roi_h.to_f64()
+        let qmax_x = 0.0
+        let qmax_y = 0.0
+        for k in 0..4u64 {
+            if q_roi.c[k].x < qmin_x { qmin_x = q_roi.c[k].x }
+            if q_roi.c[k].y < qmin_y { qmin_y = q_roi.c[k].y }
+            if q_roi.c[k].x > qmax_x { qmax_x = q_roi.c[k].x }
+            if q_roi.c[k].y > qmax_y { qmax_y = q_roi.c[k].y }
+        }
+        let tx0 = std.num.max(0i32, qmin_x.floor().to_i32() - 40i32)
+        let ty0 = std.num.max(0i32, qmin_y.floor().to_i32() - 40i32)
+        let tx1 = std.num.min(roi_w, qmax_x.ceil().to_i32() + 40i32)
+        let ty1 = std.num.min(roi_h, qmax_y.ceil().to_i32() + 40i32)
+        let tw = std.num.max(0i32, tx1 - tx0)
+        let th = std.num.max(0i32, ty1 - ty0)
+
+        tile_boxes.push(tx0)
+        tile_boxes.push(ty0)
+        tile_boxes.push(tw)
+        tile_boxes.push(th)
+        tile_offsets.push(total_planar_cap)
+        let plen = if tw > 0i32 && th > 0i32 { bsoc_planar_len(tw.to_u64(), th.to_u64()) } else { 0u64 }
+        tile_lens.push(plen)
+        total_planar_cap += plen
+    }
+
+    let planar_buf: Vec<u8> = Vec.filled<u8>(std.num.max(1u64, total_planar_cap), 0u8)
+    let has_fg: Vec<u8> = Vec.filled<u8>(n_frames, 0u8)
+    let rc_met = OcclHost.refine_sign_metal(
+        frames_rgba.view_of(), masks_u8.view_of(), n_frames, roi_w, roi_h,
+        h_inv_roi_flat.view_of(), tile_boxes.view_of(), tile_offsets.view_of(),
+        mut planar_buf, mut has_fg,
+    )
+    if rc_met != 0i32 { fail problem("Metal GPU edge refiner failed (code $rc_met)") }
+    let metal_ms = (std.perf.now_ns() - t_met0).to_f64() / 1.0e6
+
+    // Optional embedded clean repair PNG (pure Blood `image.decode`)
+    let rep_w = 0u32
+    let rep_h = 0u32
+    let rep_rgba: Vec<u8> = []
+    if a.repair_png is .Some(rp) {
+        let rb = std.sys.Fs.read(rp) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot read repair_png $rp ($kind)"),
+        }
+        let img = image.decode(rb.view_of(), image.Caps {}) catch {
+            _ => fail problem("cannot decode repair_png $rp"),
+        }
+        rep_w = img.w
+        rep_h = img.h
+        rep_rgba = move img.pixels
+    }
+
+    // 4. Pack into `.bsoc` v2 using pure-Blood SIMD `pkg/lz4` + zero-byte clear frames!
+    let t_lz0 = std.perf.now_ns()
+    let bsoc_inputs: Vec<BsocFrameInput> = []
+    let occl_cnt: u64 = 0
+    let raw_planar_bytes: u64 = 0
+    for i in 0..n_frames {
+        let tx0 = tile_boxes[i * 4 + 0]
+        let ty0 = tile_boxes[i * 4 + 1]
+        let tw  = tile_boxes[i * 4 + 2]
+        let th  = tile_boxes[i * 4 + 3]
+        let tile_vec: Vec<u8> = if has_fg[i] != 0u8 && tile_lens[i] > 0u64 {
+            occl_cnt += 1
+            let off = tile_offsets[i]
+            let ln = tile_lens[i]
+            raw_planar_bytes += ln
+            planar_buf[off..(off + ln)].to_vec()
+        } else {
+            []
+        }
+        bsoc_inputs.push(BsocFrameInput {
+            valid: tw > 0i32 && th > 0i32
+            h_inv: h_inv_uhd[i]
+            rx: rx0 + tx0
+            ry: ry0 + ty0
+            rw: tw
+            rh: th
+            planar_tile: move tile_vec
+        })
+    }
+
+    let encoded = encode_bsoc_v2(
+        tel.width.to_u32(), tel.height.to_u32(), from_f.to_i32(),
+        rep_w, rep_h, rep_rgba.view_of(), bsoc_inputs.view_of(),
+    )?
+    let _ = verify_bsoc_v2(encoded.view_of())?
+    let bsoc_bytes = encoded.len()
+    std.sys.Fs.write(a.output, encoded) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot write ${a.output} ($kind)"),
+    }
+    let lz_ms = (std.perf.now_ns() - t_lz0).to_f64() / 1.0e6
+    let total_ms = (std.perf.now_ns() - t_total0).to_f64() / 1.0e6
+    let ratio = if bsoc_bytes > 0 { raw_planar_bytes.to_f64() / bsoc_bytes.to_f64() } else { 1.0 }
+
+    OccludeReport {
+        frames: n_frames
+        occluded_frames: occl_cnt
+        clear_frames: n_frames - occl_cnt
+        roi: [rx0, ry0, roi_w, roi_h]
+        seed_frame: from_f + seed_i
+        decode_ms: (dec_ms * 10.0).round() / 10.0
+        edgetam_ms: (etam_ms * 10.0).round() / 10.0
+        metal_refine_ms: (metal_ms * 10.0).round() / 10.0
+        lz4_write_ms: (lz_ms * 10.0).round() / 10.0
+        total_ms: (total_ms * 10.0).round() / 10.0
+        bsoc_bytes
+        raw_planar_bytes
+        compression_ratio: (ratio * 100.0).round() / 100.0
+        output: a.output.clone()
+    }
+}

@@ -1,0 +1,307 @@
+/// Compact Binary Sign Occlusion Cache (`.bsoc` v2) in pure Blood 0.0.26.
+/// Layout:
+///   - 64-byte header: magic "BSOC", version=2, src_w, src_h, frame_start, num_frames,
+///     repair_w, repair_h, repair_offset, table_offset, flags (bit 0 = LZ4, bit 1 = planar W + half-res F_local).
+///   - Repair RGBA8 patch at `repair_offset` (`repair_w * repair_h * 4` bytes, optionally empty).
+///   - `num_frames` x 64-byte `BsocFrameEntry` records at `table_offset`:
+///       valid(u32), h_inv[9](f32), rx(i32), ry(i32), rw(i32), rh(i32), data_offset(u64), comp_bytes(u32), pad(u32).
+///   - Zero-byte clear frames: `valid=1, data_offset=0, comp_bytes=0` -> 0 bytes on disk, 0 GPU tile upload!
+///   - Occluded frame planar payload (before LZ4 block compression):
+///       Plane 0: `rw * rh` bytes of full-res visibility `W` (`0` = opaque fg, `255` = visible sign)
+///       Plane 1: `((rw + 1) / 2) * ((rh + 1) / 2) * 3` bytes of half-res pure-core diffused foreground RGB `F_local`.
+namespace bloodshot_track
+
+pub const BSOC_VERSION: u32 = 2u32
+pub const BSOC_FLAG_LZ4: u32 = 1u32
+pub const BSOC_FLAG_PLANAR_HALF_FG: u32 = 2u32
+
+@derive(Copy)
+pub struct BsocHeader {
+    pub version: u32
+    pub src_w: u32
+    pub src_h: u32
+    pub frame_start: i32
+    pub num_frames: u32
+    pub repair_w: u32
+    pub repair_h: u32
+    pub repair_offset: u64
+    pub table_offset: u64
+    pub flags: u32
+}
+
+@derive(Copy)
+pub struct BsocFrameMeta {
+    pub valid: bool
+    pub h_inv: [f32; 9]
+    pub rx: i32
+    pub ry: i32
+    pub rw: i32
+    pub rh: i32
+    pub data_offset: u64
+    pub comp_bytes: u32
+}
+
+pub struct BsocFrameInput {
+    pub valid: bool
+    pub h_inv: [f32; 9]
+    pub rx: i32
+    pub ry: i32
+    pub rw: i32
+    pub rh: i32
+    /// Empty for clear/invalid frames (0 bytes stored!).
+    /// Otherwise planar: `rw * rh` bytes of W followed by `((rw+1)/2)*((rh+1)/2)*3` bytes of half-res F_local RGB8.
+    pub planar_tile: Vec<u8>
+}
+
+pub fn bsoc_planar_len(rw: u64, rh: u64) -> u64 {
+    let hw = (rw + 1) / 2
+    let hh = (rh + 1) / 2
+    rw * rh + hw * hh * 3
+}
+
+/// Computes camera-UHD-pixel -> canonical `[0,1]x[0,1]` homography as 9 `f32`s from a tracked `Quad`.
+pub fn quad_to_h_inv_f32(q: Quad) -> Option<[f32; 9]> {
+    let dst = Quad {
+        c: [
+            Vec2 { x: 0.0, y: 0.0 },
+            Vec2 { x: 1.0, y: 0.0 },
+            Vec2 { x: 1.0, y: 1.0 },
+            Vec2 { x: 0.0, y: 1.0 },
+        ]
+    }
+    let h = homography_4pt(q, dst)?
+    let out = [0.0f32; 9]
+    for i in 0..9 {
+        out[i] = h.m[i].to_f32()
+    }
+    .Some(out)
+}
+
+@inline(always)
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+@inline(always)
+priv fn read_f32_le(b: [u8], off: u64) -> f32 {
+    f32.from_bits(std.bytes.load_u32_le(b, off))
+}
+
+/// Encodes a complete `.bsoc` v2 file with SIMD LZ4 block compression and zero-byte clear frames.
+pub fn encode_bsoc_v2(
+    src_w: u32,
+    src_h: u32,
+    frame_start: i32,
+    repair_w: u32,
+    repair_h: u32,
+    repair_rgba: [u8],
+    frames: [BsocFrameInput],
+) -> Vec<u8> fails { Problem } {
+    let n_frames = frames.len()
+    let rep_bytes = repair_rgba.len()
+    let expected_rep = repair_w.to_u64() * repair_h.to_u64() * 4
+    if rep_bytes != expected_rep {
+        fail problem("repair_rgba length $rep_bytes != expected $expected_rep")
+    }
+    let repair_offset: u64 = 64
+    let table_offset: u64 = repair_offset + rep_bytes
+    let mut_cursor: u64 = table_offset + n_frames * 64
+
+    let sc = lz4.CompressScratch.new()
+    let payloads: Vec<Vec<u8>> = []
+    let offsets: Vec<u64> = []
+    let comp_lens: Vec<u32> = []
+
+    for i in 0..n_frames {
+        let f = frames[i]
+        if f.valid && !f.planar_tile.is_empty() {
+            let expected = bsoc_planar_len(f.rw.to_u64(), f.rh.to_u64())
+            if f.planar_tile.len() != expected {
+                fail problem("frame $i planar_tile len ${f.planar_tile.len()} != expected $expected")
+            }
+            let comp: Vec<u8> = Vec.with_capacity_u8(lz4.compress_bound(expected))
+            let wrote = lz4.compress_block_into(f.planar_tile.view_of(), mut sc, mut comp) catch {
+                e => fail problem("lz4 compress failed on frame $i: $e")
+            }
+            offsets.push(mut_cursor)
+            comp_lens.push(wrote.to_u32())
+            mut_cursor += wrote
+            payloads.push(move comp)
+        } else {
+            offsets.push(0u64)
+            comp_lens.push(0u32)
+            payloads.push([])
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(mut_cursor)
+    // 64-byte header
+    out.push_str("BSOC")
+    out.push_u32_le(BSOC_VERSION)
+    out.push_u32_le(src_w)
+    out.push_u32_le(src_h)
+    out.push_u32_le(frame_start.to_u32())
+    out.push_u32_le(n_frames.to_u32())
+    out.push_u32_le(repair_w)
+    out.push_u32_le(repair_h)
+    out.push_u64_le(repair_offset)
+    out.push_u64_le(table_offset)
+    out.push_u32_le(BSOC_FLAG_LZ4 | BSOC_FLAG_PLANAR_HALF_FG)
+    for _ in 0..12 { out.push_byte(0u8) }
+
+    // Repair RGBA8
+    if rep_bytes > 0 { out.push_bytes(repair_rgba) }
+
+    // Frame table (64 bytes per entry: 4 + 36 + 16 + 8 = 64 -> wait: 4+36+16+8=64? Need comp_bytes too!
+    // Use 72 bytes per entry? No! Pack rx/ry/rw/rh as u16 (each fits 0..65535 for up to 64K video!):
+    //   valid(4) + h_inv[9](36) + rx(2)+ry(2)+rw(2)+rh(2) (8) + data_offset(8) + comp_bytes(4) + pad(4) = 64 bytes EXACT!)
+    for i in 0..n_frames {
+        let f = frames[i]
+        out.push_u32_le(if f.valid { 1u32 } else { 0u32 })
+        for k in 0..9 { push_f32_le(mut out, f.h_inv[k]) }
+        out.push_u16_le(f.rx.to_u16())
+        out.push_u16_le(f.ry.to_u16())
+        out.push_u16_le(f.rw.to_u16())
+        out.push_u16_le(f.rh.to_u16())
+        out.push_u64_le(offsets[i])
+        out.push_u32_le(comp_lens[i])
+        out.push_u32_le(0u32)
+    }
+
+    // Compressed tile payloads
+    for i in 0..n_frames {
+        if !payloads[i].is_empty() {
+            out.push_bytes(payloads[i].view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a `.bsoc` v2 header in O(1) with zero allocations.
+@overflow(wrap)
+pub fn parse_bsoc_header(data: [u8]) -> BsocHeader fails { Problem } {
+    if data.len() < 64 { fail problem("bsoc truncated (< 64 bytes)") }
+    if data[0] != 'B' || data[1] != 'S' || data[2] != 'O' || data[3] != 'C' {
+        fail problem("bsoc bad magic")
+    }
+    let version = std.bytes.load_u32_le(data, 4)
+    if version != BSOC_VERSION { fail problem("bsoc unsupported version $version") }
+    BsocHeader {
+        version
+        src_w: std.bytes.load_u32_le(data, 8)
+        src_h: std.bytes.load_u32_le(data, 12)
+        frame_start: std.bytes.load_u32_le(data, 16).to_i32()
+        num_frames: std.bytes.load_u32_le(data, 20)
+        repair_w: std.bytes.load_u32_le(data, 24)
+        repair_h: std.bytes.load_u32_le(data, 28)
+        repair_offset: std.bytes.load_u64_le(data, 32)
+        table_offset: std.bytes.load_u64_le(data, 40)
+        flags: std.bytes.load_u32_le(data, 48)
+    }
+}
+
+/// Reads frame `idx` metadata in O(1) with zero allocations.
+@overflow(wrap)
+pub fn read_bsoc_entry(data: [u8], hdr: BsocHeader, idx: u64) -> BsocFrameMeta fails { Problem } {
+    if idx >= hdr.num_frames.to_u64() { fail problem("bsoc frame index $idx out of range") }
+    let off = hdr.table_offset + idx * 64
+    if off + 64 > data.len() { fail problem("bsoc frame table truncated") }
+    let h = [0.0f32; 9]
+    for k in 0..9 { h[k] = read_f32_le(data, off + 4 + k * 4) }
+    BsocFrameMeta {
+        valid: std.bytes.load_u32_le(data, off) != 0u32
+        h_inv: h
+        rx: std.bytes.load_u16_le(data, off + 40).to_i32()
+        ry: std.bytes.load_u16_le(data, off + 42).to_i32()
+        rw: std.bytes.load_u16_le(data, off + 44).to_i32()
+        rh: std.bytes.load_u16_le(data, off + 46).to_i32()
+        data_offset: std.bytes.load_u64_le(data, off + 48)
+        comp_bytes: std.bytes.load_u32_le(data, off + 56)
+    }
+}
+
+/// Decompresses an occluded frame's planar `(W_full, F_half)` tile into caller-owned `dst` using SIMD LZ4.
+/// Returns `0` for zero-byte clear frames.
+pub fn decode_bsoc_tile(data: [u8], meta: BsocFrameMeta, mut dst: [u8]) -> u64 fails { Problem } {
+    if !meta.valid || meta.comp_bytes == 0u32 || meta.data_offset == 0u64 { return 0u64 }
+    let end = meta.data_offset + meta.comp_bytes.to_u64()
+    if end > data.len() { fail problem("bsoc tile payload truncated") }
+    let expected = bsoc_planar_len(meta.rw.to_u64(), meta.rh.to_u64())
+    if dst.len() < expected { fail problem("bsoc dst buffer too small") }
+    let wrote = lz4.decompress_block_slice(data[meta.data_offset..end], mut dst) catch {
+        e => fail problem("lz4 decompress failed: $e")
+    }
+    if wrote != expected { fail problem("bsoc decoded $wrote bytes != expected $expected") }
+    wrote
+}
+
+/// Sanity-checks an encoded `.bsoc` v2 payload in memory (verifying header, entry table, and first occluded tile LZ4 decode).
+pub fn verify_bsoc_v2(data: [u8]) -> u64 fails { Problem } {
+    let hdr = parse_bsoc_header(data)?
+    let verified: u64 = 0
+    for i in 0..hdr.num_frames.to_u64() {
+        let m = read_bsoc_entry(data, hdr, i)?
+        if m.valid && m.comp_bytes > 0u32 && verified == 0u64 {
+            let need = bsoc_planar_len(m.rw.to_u64(), m.rh.to_u64())
+            let scratch: Vec<u8> = Vec.filled<u8>(need, 0u8)
+            let got = decode_bsoc_tile(data, m, mut scratch)?
+            if got != need { fail problem("bsoc self-verify tile size mismatch") }
+            verified += 1
+        }
+    }
+    verified
+}
+
+test "bsoc v2 roundtrip compresses occluded tiles and stores clear frames in zero bytes" {
+    let rw: u64 = 128
+    let rh: u64 = 64
+    let plen = bsoc_planar_len(rw, rh)
+    let tile: Vec<u8> = Vec.filled<u8>(plen, 255u8)
+    // Paint a synthetic 32x32 opaque foreground patch + smooth skin colour in half-res plane
+    for y in 16..48 {
+        for x in 32..64 {
+            tile[y * rw + x] = 0u8
+        }
+    }
+    let f_off = rw * rh
+    let hw = (rw + 1) / 2
+    let hh = (rh + 1) / 2
+    for i in 0..(hw * hh) {
+        tile[f_off + i * 3 + 0] = 140u8
+        tile[f_off + i * 3 + 1] = 85u8
+        tile[f_off + i * 3 + 2] = 62u8
+    }
+    let q = Quad {
+        c: [
+            Vec2 { x: 100.0, y: 100.0 },
+            Vec2 { x: 228.0, y: 100.0 },
+            Vec2 { x: 228.0, y: 164.0 },
+            Vec2 { x: 100.0, y: 164.0 },
+        ]
+    }
+    let h_inv = quad_to_h_inv_f32(q) ?? [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let frames = [
+        BsocFrameInput { valid: true, h_inv, rx: 100i32, ry: 100i32, rw: 128i32, rh: 64i32, planar_tile: [] },
+        BsocFrameInput { valid: true, h_inv, rx: 100i32, ry: 100i32, rw: 128i32, rh: 64i32, planar_tile: tile.clone() },
+    ]
+    let res = try {
+        let encoded = encode_bsoc_v2(3840u32, 2160u32, 12329i32, 0u32, 0u32, b"", frames)?
+        let hdr = parse_bsoc_header(encoded.view_of())?
+        assert(hdr.version == 2u32)
+        assert(hdr.num_frames == 2u32)
+        let m0 = read_bsoc_entry(encoded.view_of(), hdr, 0)?
+        let m1 = read_bsoc_entry(encoded.view_of(), hdr, 1)?
+        assert(m0.comp_bytes == 0u32 && m0.data_offset == 0u64)
+        assert(m1.comp_bytes > 0u32 && m1.comp_bytes.to_u64() < plen / 5)
+        let decoded: Vec<u8> = Vec.filled<u8>(plen, 0u8)
+        let n = decode_bsoc_tile(encoded.view_of(), m1, mut decoded)?
+        assert(n == plen)
+        assert(decoded[20 * rw + 40] == 0u8)
+        assert(decoded[0] == 255u8)
+        assert(decoded[f_off] == 140u8)
+        let verified = verify_bsoc_v2(encoded.view_of())?
+        assert(verified == 1u64)
+        true
+    }
+    assert(res is .Ok(true))
+}

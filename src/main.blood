@@ -14,6 +14,8 @@ pub enum Tool {
     TrackBatch(TrackBatchArgs)
     /// Renders a 3x2 visual verification contact sheet JPEG (with colour-coded tracked quad overlays at entry, 25%, ref, worst-jerk, 75%, and exit) plus honest visibility ranges for an existing `track-scene/1` JSON.
     Inspect(InspectArgs)
+    /// Computes native Apple Silicon (CoreML EdgeTAM ANE + Metal GPU edge refiner + SIMD LZ4) per-sign occlusion cache (`.bsoc` v2) with zero Python and zero-byte clear frames.
+    Occlude(OccludeArgs)
     /// Runs the built-in synthetic sub-pixel conformance test (28 deg tilt, 2 Hz gait bob, 14% flicker, 40% occlusion).
     SelfTest(SelfTestArgs)
     /// Serves bloodshot-track tools over the Model Context Protocol (JSON-RPC on stdin/stdout).
@@ -129,6 +131,39 @@ pub struct InspectArgs {
 
 @derive(std.Json, cli.Command, ArgumentType)
 @std.Json(deny_unknown_fields)
+pub struct OccludeArgs {
+    /// Path to source MP4 clip.
+    @cli.Command(positional: true)
+    pub input: str
+    /// Path to existing `track-scene/1` JSON file (or supply `--quads-csv`).
+    pub scene: Option<str> = .None
+    /// Anchor ID inside `scene` JSON (default: first anchor).
+    pub id: Option<str> = .None
+    /// Optional path to raw 8-column corner CSV (`x0,y0,x1,y1,x2,y2,x3,y3` per row).
+    pub quads_csv: Option<str> = .None
+    /// First source frame index (required with `--quads-csv`).
+    pub from_frame: Option<u64> = .None
+    /// Last source frame index inclusive (required with `--quads-csv`).
+    pub to_frame: Option<u64> = .None
+    /// Row offset into `--quads-csv` corresponding to `--from-frame` (default 0).
+    pub csv_offset: u64 = 0
+    /// Directory containing compiled CoreML EdgeTAM v1.2 `.mlmodelc` models.
+    pub models_dir: str
+    /// Optional explicit seed source frame index inside the window (default: anchor `ref_frame` or last frame).
+    pub seed_frame: Option<u64> = .None
+    /// Optional context margin in pixels around the sign motion envelope (default 180).
+    pub context_pad: u64 = 180
+    /// Optional clean repair RGBA PNG to embed inside the `.bsoc` v2 file.
+    pub repair_png: Option<str> = .None
+    /// Output `.bsoc` v2 file path.
+    @cli.Command(short: "o")
+    pub output: str
+    /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
 pub struct SelfTestArgs {
     /// Unused placeholder flag for zero-argument MCP invocation.
     pub verbose: bool = false
@@ -197,7 +232,7 @@ priv fn basename(path: str) -> str {
     if parts.is_empty() { path } else { parts[parts.len() - 1].clone() }
 }
 
-pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, OcclHost } fails { Problem } {
     match tool {
         .Telemetry(a) => {
             let t0 = std.perf.now_ns()
@@ -475,6 +510,10 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let qc = evaluate_qc(pyrs.view_of(), quads.view_of(), mets.view_of(), from_f, ref_i, .None, .Some(a.output.clone()))?
             "{\"id\":${std.json.encode(anc.id)},\"verify_sheet\":${std.json.encode(a.output)},\"qc\":${std.json.encode(qc)}}"
         },
+        .Occlude(a) => {
+            let rep = run_occlude(a)?
+            std.json.encode(rep)
+        },
         .SelfTest(_) => {
             let t0 = std.perf.now_ns()
             let (med_sl3, p95_sl3, med_slip, med_ba) = run_synthetic_conformance()?
@@ -496,7 +535,7 @@ priv struct McpCall { name: str, @std.Json(raw) arguments: str = "{}" }
 @derive(std.Json)
 priv struct McpText { r#type: str = "text", text: str }
 
-priv fn serve_mcp() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn serve_mcp() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, OcclHost } fails { std.sys.IoError } {
     let received = std.bytes.Bytes.new()
     while true {
         while std.bytes.find_byte_opt(received.view_of(), '\n') is .Some(end) {
@@ -531,7 +570,7 @@ priv fn serve_mcp() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
     }
 }
 
-priv fn answer_mcp(method: str, params: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { jsonrpc.RpcError } {
+priv fn answer_mcp(method: str, params: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, OcclHost } fails { jsonrpc.RpcError } {
     match method {
         "initialize" => "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodshot-track\",\"version\":\"$VERSION\"},\"instructions\":${std.json.encode(MCP_INSTRUCTIONS)}}",
         "ping" => "{}",
@@ -568,6 +607,7 @@ priv fn decode_mcp_tool(name: str, args: str) -> Tool fails { Problem } {
         "track_plane" => .TrackPlane(std.json.decode<TrackPlaneArgs>(args) catch { _ => fail problem("invalid track_plane arguments") }),
         "track_batch" => .TrackBatch(std.json.decode<TrackBatchArgs>(args) catch { _ => fail problem("invalid track_batch arguments") }),
         "inspect" => .Inspect(std.json.decode<InspectArgs>(args) catch { _ => fail problem("invalid inspect arguments") }),
+        "occlude" => .Occlude(std.json.decode<OccludeArgs>(args) catch { _ => fail problem("invalid occlude arguments") }),
         "self_test" => .SelfTest(std.json.decode<SelfTestArgs>(args) catch { _ => fail problem("invalid self_test arguments") }),
         _ => fail problem("unknown tool '$name'"),
     }
@@ -583,21 +623,23 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.St
             return cli.report(usage)
         },
     }
-    if tool is .Mcp {
-        serve_mcp() catch { std.sys.IoError { .. } => return 1 }
-        return 0
-    }
-    match try tool.run() {
-        .Ok(out) => {
-            if complaint is .Some(c) { std.sys.Stdio.eprintln(c.record(out, false)) }
-            std.sys.Stdio.write_out("$out\n") catch { std.sys.IoError { .. } => return 1 }
-            0
-        },
-        .Err(p) => {
-            let msg = p.explained()
-            if complaint is .Some(c) { std.sys.Stdio.eprintln(c.record(msg, true)) }
-            std.sys.Stdio.eprintln("bloodshot-track: $msg")
-            if p.is_ours { 1 } else { 2 }
-        },
+    provide { OcclHost } {
+        if tool is .Mcp {
+            serve_mcp() catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        match try tool.run() {
+            .Ok(out) => {
+                if complaint is .Some(c) { std.sys.Stdio.eprintln(c.record(out, false)) }
+                std.sys.Stdio.write_out("$out\n") catch { std.sys.IoError { .. } => return 1 }
+                0
+            },
+            .Err(p) => {
+                let msg = p.explained()
+                if complaint is .Some(c) { std.sys.Stdio.eprintln(c.record(msg, true)) }
+                std.sys.Stdio.eprintln("bloodshot-track: $msg")
+                if p.is_ours { 1 } else { 2 }
+            },
+        }
     }
 }
