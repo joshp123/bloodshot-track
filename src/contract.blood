@@ -1,0 +1,339 @@
+/// Canonical `track-scene/1` JSON contract plus derived Resolve Fusion `.setting` and OpenUSD `.usda` exporters.
+/// Convention:
+///   - 2D plate pixels: top-left origin, Y down, pixel centers at (x + 0.5, y + 0.5)
+///   - 3D world & camera: OpenUSD right-handed, +Y up, -Z camera view, row-major 4x4 column-vector matrix
+///     (converted from X-right/Y-down/Z-forward via S = diag(1, -1, -1))
+namespace bloodshot_track
+
+@derive(std.Json)
+pub struct PlateSpec {
+    pub width: u64
+    pub height: u64
+    @std.Json(rename: "pixelOrigin")
+    pub pixel_origin: str = "top-left"
+    @std.Json(rename: "pixelCenter")
+    pub pixel_center: f64 = 0.5
+    pub space: str = "source_pixels"
+    @std.Json(rename: "sourceFrames")
+    pub source_frames: Vec<u64>
+    @std.Json(rename: "distortionApplied")
+    pub distortion_applied: bool = false
+}
+
+@derive(std.Json)
+pub struct ClockSpec {
+    pub fps: Vec<u64>
+    @std.Json(rename: "firstFrame")
+    pub first_frame: u64
+    @std.Json(rename: "dropFrame")
+    pub drop_frame: bool = false
+}
+
+@derive(std.Json)
+pub struct WorldSpec {
+    pub units: str = "plane_distance"
+    pub up: str = "+Y"
+    pub handedness: str = "right"
+    pub frame: str = "openusd_camera"
+}
+
+@derive(Copy, std.Json)
+pub struct ShutterSpec {
+    @std.Json(rename: "rollingReadoutSeconds")
+    pub rolling_readout_seconds: f64
+    @std.Json(rename: "medianExposureSeconds")
+    pub median_exposure_seconds: f64
+    @std.Json(rename: "medianShutterAngleDeg")
+    pub median_shutter_angle_deg: f64
+}
+
+@derive(std.Json)
+pub struct ShotSpec {
+    pub clip: str
+    pub plate: PlateSpec
+    pub clock: ClockSpec
+    pub world: WorldSpec = WorldSpec {}
+    pub shutter: ShutterSpec
+}
+
+@derive(std.Json)
+pub struct CameraIntrinsics {
+    pub projection: str = "perspective"
+    @std.Json(rename: "imageSize")
+    pub image_size: Vec<u64>
+    @std.Json(rename: "focalPx")
+    pub focal_px: Vec<f64>
+    @std.Json(rename: "principalPx")
+    pub principal_px: Vec<f64>
+    @std.Json(rename: "distortionModel")
+    pub distortion_model: str = "none"
+}
+
+@derive(std.Json)
+pub struct CameraSample {
+    pub frame: u64
+    /// 4x4 camera-to-world row-major matrix in OpenUSD frame (+X right, +Y up, -Z view).
+    pub m: Vec<f64>
+    pub exposure_s: f64
+    pub shutter_angle_deg: f64
+}
+
+@derive(std.Json)
+pub struct CameraTrack {
+    pub intrinsics: CameraIntrinsics
+    pub convention: str = "column-vector row-major, +X right +Y up -Z forward"
+    pub samples: Vec<CameraSample>
+}
+
+@derive(std.Json)
+pub struct PlaneAnchor {
+    pub id: str
+    pub space: str = "world"
+    pub kind: str = "plane"
+    @std.Json(rename: "refFrame")
+    pub ref_frame: u64
+    @std.Json(rename: "planeNormalWorld")
+    pub plane_normal_world: Vec<f64>
+    /// 4 corners of the world plane at ref_frame (OpenUSD +Y up / -Z forward) in reading order TL,TR,BR,BL.
+    @std.Json(rename: "worldCorners")
+    pub world_corners: Vec<Vec<f64>>
+    /// Derived 2D 4K pixel quads [x0,y0,x1,y1,x2,y2,x3,y3] per frame for 2D renderers.
+    @std.Json(rename: "derivedQuads")
+    pub derived_quads: Vec<Vec<f64>>
+    /// Frame status: "measured" | "blended" | "interpolated".
+    pub status: Vec<str>
+    pub inlier_share: Vec<f64>
+    pub ncc: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct TrackScene {
+    pub contract: str = "track-scene/1"
+    pub producer: str = "bloodshot-track/0.1.0"
+    pub shot: ShotSpec
+    pub camera: CameraTrack
+    pub anchors: Vec<PlaneAnchor>
+}
+
+priv fn round_n(v: f64, scale: f64) -> f64 { (v * scale).round() / scale }
+
+/// Builds a canonical `TrackScene` (`track-scene/1`) from the ESM+6-DoF BA solution and telemetry.
+pub fn build_track_scene(
+    clip_name: str,
+    anchor_id: str,
+    width: u64,
+    height: u64,
+    fps_num: u64,
+    fps_den: u64,
+    from_frame: u64,
+    ref_frame: u64,
+    fx: f64,
+    cx: f64,
+    cy: f64,
+    r_cam: [Mat3],
+    exposures: [f64],
+    shutter_angles: [f64],
+    sl3: Sl3TrackResult,
+    pose: PlanePoseResult,
+) -> TrackScene {
+    let n = r_cam.len()
+    let s_mat = Mat3.diag(1.0, -1.0, -1.0)
+    let q_opt = spin(pose.q_off)
+    let samples: Vec<CameraSample> = []
+    for i in 0..n {
+        let r_cw = r_cam[i].mul(q_opt).mul(spin(pose.dw_frames[i]))
+        let r_usd = s_mat.mul(r_cw).mul(s_mat)
+        let c_w = pose.c_frames[i]
+        let t_usd = s_mat.apply(c_w)
+        let m16: Vec<f64> = [
+            round_n(r_usd.m[0], 1.0e7), round_n(r_usd.m[1], 1.0e7), round_n(r_usd.m[2], 1.0e7), round_n(t_usd.x, 1.0e7),
+            round_n(r_usd.m[3], 1.0e7), round_n(r_usd.m[4], 1.0e7), round_n(r_usd.m[5], 1.0e7), round_n(t_usd.y, 1.0e7),
+            round_n(r_usd.m[6], 1.0e7), round_n(r_usd.m[7], 1.0e7), round_n(r_usd.m[8], 1.0e7), round_n(t_usd.z, 1.0e7),
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        samples.push(CameraSample {
+            frame: from_frame + i,
+            m: m16,
+            exposure_s: round_n(exposures[i], 1.0e6),
+            shutter_angle_deg: round_n(shutter_angles[i], 100.0),
+        })
+    }
+
+    // 3D world corners of the plane in OpenUSD coordinates
+    let c_norm = Quad.project(sl3.tmpl.t_norm, sl3.tmpl.box_corners)
+    let wc: Vec<Vec<f64>> = []
+    for k in 0..4u64 {
+        let ray = pose.m_ref.apply(Vec3 { x: c_norm.c[k].x, y: c_norm.c[k].y, z: 1.0 })
+        let denom = ray.dot(pose.plane_normal)
+        let xw = ray.scaled(1.0 / if denom.abs() < 1.0e-9 { 1.0 } else { denom })
+        let xu = s_mat.apply(xw)
+        wc.push([round_n(xu.x, 1.0e6), round_n(xu.y, 1.0e6), round_n(xu.z, 1.0e6)])
+    }
+    let n_usd = s_mat.apply(pose.plane_normal.normalized())
+
+    let quads: Vec<Vec<f64>> = []
+    let status: Vec<str> = []
+    let inl: Vec<f64> = []
+    let ncc: Vec<f64> = []
+    for i in 0..n {
+        let q = pose.corners_hybrid[i]
+        quads.push([
+            round_n(q.c[0].x, 1000.0), round_n(q.c[0].y, 1000.0),
+            round_n(q.c[1].x, 1000.0), round_n(q.c[1].y, 1000.0),
+            round_n(q.c[2].x, 1000.0), round_n(q.c[2].y, 1000.0),
+            round_n(q.c[3].x, 1000.0), round_n(q.c[3].y, 1000.0),
+        ])
+        let met = sl3.metrics[i]
+        let st = if met.ok && met.vis_share >= 0.45 {
+            "measured"
+        } else if met.ok && met.vis_share >= 0.22 {
+            "blended"
+        } else {
+            "interpolated"
+        }
+        status.push(st.clone())
+        inl.push(round_n(met.inlier_share, 1000.0))
+        ncc.push(round_n(met.ncc, 1000.0))
+    }
+
+    let med_exp = median_f64(exposures)
+    let med_ang = median_f64(shutter_angles)
+
+    TrackScene {
+        shot: ShotSpec {
+            clip: clip_name.clone(),
+            plate: PlateSpec { width, height, source_frames: [from_frame, from_frame + n - 1] },
+            clock: ClockSpec { fps: [fps_num, fps_den], first_frame: from_frame },
+            shutter: ShutterSpec {
+                rolling_readout_seconds: round_n(pose.rs_s, 1.0e5),
+                median_exposure_seconds: round_n(med_exp, 1.0e6),
+                median_shutter_angle_deg: round_n(med_ang, 100.0),
+            }
+        },
+        camera: CameraTrack {
+            intrinsics: CameraIntrinsics {
+                image_size: [width, height],
+                focal_px: [round_n(fx, 100.0), round_n(fx, 100.0)],
+                principal_px: [round_n(cx, 100.0), round_n(cy, 100.0)],
+            },
+            samples
+        },
+        anchors: [PlaneAnchor {
+            id: anchor_id.clone(),
+            ref_frame,
+            plane_normal_world: [round_n(n_usd.x, 1.0e6), round_n(n_usd.y, 1.0e6), round_n(n_usd.z, 1.0e6)],
+            world_corners: wc,
+            derived_quads: quads,
+            status,
+            inlier_share: inl,
+            ncc
+        }]
+    }
+}
+
+/// Emits a native DaVinci Resolve Fusion `.setting` (`CornerPositioner`) with exact pixel-center Y-up
+/// coordinates `(x + 0.5)/W`, `1 - (y + 0.5)/H`, `MappingType = 1` (Perspective), `Linear = true`,
+/// and exact `djmd` `ShutterAngle`.
+pub fn export_fusion_setting(scene: TrackScene, anchor_idx: u64) -> str fails { Problem } {
+    if anchor_idx >= scene.anchors.len() { fail problem("anchor index $anchor_idx out of range") }
+    let a = scene.anchors[anchor_idx]
+    let w = scene.shot.plate.width.to_f64()
+    let h = scene.shot.plate.height.to_f64()
+    let shutter = scene.shot.shutter.median_shutter_angle_deg
+    let names = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"]
+    let splines: Vec<str> = []
+    for ci in 0..4u64 {
+        let nm = names[ci]
+        let kx: Vec<str> = []
+        let ky: Vec<str> = []
+        for i in 0..a.derived_quads.len() {
+            let q = a.derived_quads[i]
+            let u = (q[ci * 2] + 0.5) / w
+            let v = 1.0 - (q[ci * 2 + 1] + 0.5) / h
+            kx.push("            [$i] = { $u, Flags = { Linear = true } }")
+            ky.push("            [$i] = { $v, Flags = { Linear = true } }")
+        }
+        let kxs = std.text.join(kx, ",\n")
+        let kys = std.text.join(ky, ",\n")
+        splines.push("        ${nm}Path = XYPath {\n          Inputs = {\n            X = Input { SourceOp = \"${nm}PathX\", Source = \"Value\" },\n            Y = Input { SourceOp = \"${nm}PathY\", Source = \"Value\" }\n          }\n        },\n        ${nm}PathX = BezierSpline { KeyFrames = {\n$kxs\n        } },\n        ${nm}PathY = BezierSpline { KeyFrames = {\n$kys\n        } }")
+    }
+    let body = std.text.join(splines, ",\n")
+    "{\n  Tools = ordered() {\n    ${a.id}_CornerPin = CornerPositioner {\n      Inputs = {\n        MappingType = Input { Value = 1 },\n        MotionBlur = Input { Value = 1 },\n        Quality = Input { Value = 6 },\n        ShutterAngle = Input { Value = $shutter },\n        TopLeft = Input { SourceOp = \"TopLeftPath\", Source = \"Value\" },\n        TopRight = Input { SourceOp = \"TopRightPath\", Source = \"Value\" },\n        BottomRight = Input { SourceOp = \"BottomRightPath\", Source = \"Value\" },\n        BottomLeft = Input { SourceOp = \"BottomLeftPath\", Source = \"Value\" }\n      }\n    },\n$body\n  }\n}\n"
+}
+
+/// Emits an OpenUSD `.usda` scene containing the calibrated `Camera` (time-sampled 4x4 transform)
+/// and the rigid 3D `Mesh` plane anchor (compatible with Resolve USD `uLoader`, Blender, Houdini).
+pub fn export_usda(scene: TrackScene, anchor_idx: u64) -> str fails { Problem } {
+    if anchor_idx >= scene.anchors.len() { fail problem("anchor index $anchor_idx out of range") }
+    let a = scene.anchors[anchor_idx]
+    let fps = scene.shot.clock.fps[0].to_f64() / std.num.max(scene.shot.clock.fps[1], 1).to_f64()
+    let w = scene.shot.plate.width.to_f64()
+    let h = scene.shot.plate.height.to_f64()
+    let fx = scene.camera.intrinsics.focal_px[0]
+    // USD apertures & focalLength are in tenths of scene units (with metersPerUnit = 1, 36mm = 0.36)
+    let hap = 0.36
+    let vap = hap * (h / w)
+    let fl = hap * (fx / w)
+    let n = scene.camera.samples.len()
+    let xforms: Vec<str> = []
+    for i in 0..n {
+        let s = scene.camera.samples[i]
+        // USD matrices are row-vector (transpose of column-vector 4x4!)
+        let m = s.m
+        xforms.push("            $i: ( (${m[0]}, ${m[4]}, ${m[8]}, ${m[12]}), (${m[1]}, ${m[5]}, ${m[9]}, ${m[13]}), (${m[2]}, ${m[6]}, ${m[10]}, ${m[14]}), (${m[3]}, ${m[7]}, ${m[11]}, ${m[15]}) ),")
+    }
+    let xf_str = std.text.join(xforms, "\n")
+    let wc = a.world_corners
+    let pts = "(${wc[0][0]}, ${wc[0][1]}, ${wc[0][2]}), (${wc[1][0]}, ${wc[1][1]}, ${wc[1][2]}), (${wc[2][0]}, ${wc[2][1]}, ${wc[2][2]}), (${wc[3][0]}, ${wc[3][1]}, ${wc[3][2]})"
+    "#usda 1.0\n(\n    defaultPrim = \"World\"\n    upAxis = \"Y\"\n    metersPerUnit = 1\n    framesPerSecond = $fps\n    timeCodesPerSecond = $fps\n    startTimeCode = 0\n    endTimeCode = ${n - 1}\n)\n\ndef Xform \"World\" {\n    def Camera \"Camera\" {\n        float focalLength = $fl\n        float horizontalAperture = $hap\n        float verticalAperture = $vap\n        float2 clippingRange = (0.05, 1000)\n        matrix4d xformOp:transform.timeSamples = {\n$xf_str\n        }\n        uniform token[] xformOpOrder = [\"xformOp:transform\"]\n    }\n    def Mesh \"${a.id}\" {\n        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n        point3f[] points = [$pts]\n        texCoord2f[] primvars:st = [(0, 1), (1, 1), (1, 0), (0, 0)] (\n            interpolation = \"vertex\"\n        )\n    }\n}\n"
+}
+
+test "export Fusion CornerPositioner and OpenUSD usda from track-scene/1" {
+    let scene = TrackScene {
+        shot: ShotSpec {
+            clip: "synthetic.mp4",
+            plate: PlateSpec { width: 3840, height: 2160, source_frames: [100, 101] },
+            clock: ClockSpec { fps: [50, 1], first_frame: 100 },
+            shutter: ShutterSpec {
+                rolling_readout_seconds: 0.014,
+                median_exposure_seconds: 0.01,
+                median_shutter_angle_deg: 180.0,
+            }
+        },
+        camera: CameraTrack {
+            intrinsics: CameraIntrinsics {
+                image_size: [3840, 2160],
+                focal_px: [2434.0, 2434.0],
+                principal_px: [1920.0, 1080.0],
+            },
+            samples: [
+                CameraSample { frame: 100, m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], exposure_s: 0.01, shutter_angle_deg: 180.0 },
+                CameraSample { frame: 101, m: [1.0, 0.0, 0.0, 0.01, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], exposure_s: 0.01, shutter_angle_deg: 180.0 },
+            ]
+        },
+        anchors: [PlaneAnchor {
+            id: "sign_test",
+            ref_frame: 100,
+            plane_normal_world: [0.0, 0.0, 1.0],
+            world_corners: [[-0.5, 0.3, -2.0], [0.5, 0.3, -2.0], [0.5, -0.3, -2.0], [-0.5, -0.3, -2.0]],
+            derived_quads: [
+                [1000.0, 600.0, 1400.0, 600.0, 1400.0, 800.0, 1000.0, 800.0],
+                [1002.0, 601.0, 1402.0, 601.0, 1402.0, 801.0, 1002.0, 801.0],
+            ],
+            status: ["measured", "measured"],
+            inlier_share: [0.95, 0.94],
+            ncc: [0.99, 0.98],
+        }]
+    }
+    let f_res = try export_fusion_setting(scene.clone(), 0)
+    let f_txt = match f_res { .Ok(s) => s, .Err(_) => { assert(false); return } }
+    assert(f_txt.contains("MappingType = Input { Value = 1 }"))
+    assert(f_txt.contains("ShutterAngle = Input { Value = 180"))
+    assert(f_txt.contains("Flags = { Linear = true }"))
+
+    let u_res = try export_usda(scene, 0)
+    let u_txt = match u_res { .Ok(s) => s, .Err(_) => { assert(false); return } }
+    assert(u_txt.contains("#usda 1.0"))
+    assert(u_txt.contains("def Camera \"Camera\""))
+    assert(u_txt.contains("def Mesh \"sign_test\""))
+}

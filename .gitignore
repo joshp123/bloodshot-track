@@ -1,0 +1,11 @@
+.blood/
+.devenv/
+build/
+scratch/
+*.mp4
+*.mov
+*.mkv
+*.npz
+*.drp
+*.drt
+.DS_Store

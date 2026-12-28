@@ -1,0 +1,11 @@
+Package {
+    name: "bloodshot_track"
+    version: "0.1.0"
+    entry: "bloodshot_track.main"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

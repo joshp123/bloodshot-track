@@ -1,0 +1,386 @@
+/// Multi-scale ESM (Efficient Second-Order Minimization) on SL(3) with Tukey biweight IRLS.
+/// Fixed canonical anchor eliminates cumulative drift; pixel-center convention eliminates 0.5px bias;
+/// Tukey biweight + MAD gives occluders (pedestrians, poles, glare) exact zero weight.
+namespace bloodshot_track
+
+@derive(Copy, std.Json)
+pub struct AlignMetrics {
+    pub inlier_share: f64
+    pub ncc: f64
+    pub mad: f64
+    pub vis_share: f64
+    pub ok: bool
+}
+
+priv struct PyrLevel {
+    w: u64
+    h: u64
+    t_lvl: Mat3
+    idx: Vec<u64>
+    u: Vec<f64>
+    v: Vec<f64>
+    f0: Vec<f64>
+    f1: Vec<f64>
+    f2: Vec<f64>
+    // Precomputed reference Jacobians (M * 3 * 8) flattened as [m * 24 + c * 8 + k]
+    j_ref: Vec<f64>
+}
+
+pub struct PlanarTemplate {
+    pub w: u64
+    pub h: u64
+    pub box_corners: Quad
+    pub t_norm: Mat3
+    pub h_ref: Mat3
+    priv levels: Vec<PyrLevel>
+}
+
+priv const CH_W: [f64; 3] = [1.0, 0.65, 0.65]
+
+priv fn fill_sl3_jac_row(fu: f64, fv: f64, u: f64, v: f64, cw: f64, mut out: Vec<f64>, off: u64) {
+    let sfu = fu * cw
+    let sfv = fv * cw
+    out[off + 0] = sfu
+    out[off + 1] = sfv
+    out[off + 2] = 3.0 * (sfu * u + sfv * v)
+    out[off + 3] = -sfu * v + sfv * u
+    out[off + 4] = sfu * u - sfv * v
+    out[off + 5] = sfu * v + sfv * u
+    out[off + 6] = -u * (sfu * u + sfv * v)
+    out[off + 7] = -v * (sfu * u + sfv * v)
+}
+
+/// Builds a 3-level ESM-SL(3) canonical planar template from a reference frame pyramid and seed quad.
+pub fn PlanarTemplate.build(ref_pyr: GrayPyramid, q_ref: Quad, target_w: u64) -> PlanarTemplate fails { Problem } {
+    let (w0, h0) = q_ref.size()
+    if w0 < 8.0 || h0 < 8.0 { fail problem("seed quad is too small (${w0}x${h0} px)") }
+    let aspect = w0 / h0.max(1.0)
+    let tw = w0.min(target_w.to_f64()).round().clamp(112.0, 480.0).to_u64()
+    let th = (tw.to_f64() / aspect).round().clamp(56.0, 360.0).to_u64()
+    let tw2 = (th.to_f64() * aspect).round().clamp(112.0, 520.0).to_u64()
+    let m = std.num.max(8, (0.16 * std.num.min(tw2, th).to_f64()).round().to_u64())
+    // Divisible by 4 so all 3 pyramid levels preserve exact pixel centers!
+    let w = ((tw2 + 2 * m + 3) / 4) * 4
+    let h = ((th + 2 * m + 3) / 4) * 4
+    let mx = (w - tw2) / 2
+    let my = (h - th) / 2
+    let box_corners = Quad {
+        c: [
+            Vec2 { x: mx.to_f64(), y: my.to_f64() },
+            Vec2 { x: (mx + tw2).to_f64(), y: my.to_f64() },
+            Vec2 { x: (mx + tw2).to_f64(), y: (my + th).to_f64() },
+            Vec2 { x: mx.to_f64(), y: (my + th).to_f64() },
+        ]
+    }
+    // Exact pixel-center normalization: pixel x in [0..w-1] has center (x + 0.5) -> u = 2*(x+0.5)/w - 1
+    let t_norm = Mat3 { m: [2.0 / w.to_f64(), 0.0, -1.0 + 1.0 / w.to_f64(), 0.0, 2.0 / h.to_f64(), -1.0 + 1.0 / h.to_f64(), 0.0, 0.0, 1.0] }
+    let h_px = homography_4pt(box_corners, q_ref) ?? fail problem("degenerate seed quad (cannot solve homography)")
+    let h_ref = h_px.mul(t_norm.inv()).normalize_h()
+
+    let pad_x = std.num.max(2, mx / 2)
+    let pad_y = std.num.max(2, my / 2)
+    let levels: Vec<PyrLevel> = []
+    for lvl in 0..3u64 {
+        let lw = w >> lvl
+        let lh = h >> lvl
+        let t_lvl = Mat3 { m: [2.0 / lw.to_f64(), 0.0, -1.0 + 1.0 / lw.to_f64(), 0.0, 2.0 / lh.to_f64(), -1.0 + 1.0 / lh.to_f64(), 0.0, 0.0, 1.0] }
+        let h_lvl = h_ref.mul(t_lvl)
+        let (patch, in_ref) = warp_patch(ref_pyr, h_lvl, lw, lh, true)
+        let feats = compute_features(patch.view_of(), lw, lh)
+        let su = lw.to_f64() * 0.5 * 0.125
+        let sv = lh.to_f64() * 0.5 * 0.125
+        let (du0, dv0) = sobel_xy(feats.c0.view_of(), lw, lh, 1.0)
+        let (du1, dv1) = sobel_xy(feats.c1.view_of(), lw, lh, 1.0)
+        let (du2, dv2) = sobel_xy(feats.c2.view_of(), lw, lh, 1.0)
+
+        let px0 = std.num.max(2, pad_x >> lvl)
+        let py0 = std.num.max(2, pad_y >> lvl)
+        // Collect interior valid pixels and threshold weak flat pixels if > 14k
+        let cand_idx: Vec<u64> = []
+        let cand_grad: Vec<f64> = []
+        for y in py0..(lh - py0) {
+            let row = y * lw
+            for x in px0..(lw - px0) {
+                let k = row + x
+                if !in_ref[k] { continue }
+                let g = (du0[k] * du0[k] + dv0[k] * dv0[k]).sqrt()
+                cand_idx.push(k)
+                cand_grad.push(g)
+            }
+        }
+        let thr = if cand_idx.len() > 12000 { percentile_f64(cand_grad.view_of(), 30.0) } else { 0.0 }
+        let idx: Vec<u64> = []
+        let u_s: Vec<f64> = []
+        let v_s: Vec<f64> = []
+        let f0: Vec<f64> = []
+        let f1: Vec<f64> = []
+        let f2: Vec<f64> = []
+        for ci in 0..cand_idx.len() {
+            if cand_grad[ci] < thr { continue }
+            let k = cand_idx[ci]
+            let x = k % lw
+            let y = k / lw
+            idx.push(k)
+            u_s.push((x.to_f64() + 0.5) * (2.0 / lw.to_f64()) - 1.0)
+            v_s.push((y.to_f64() + 0.5) * (2.0 / lh.to_f64()) - 1.0)
+            f0.push(feats.c0[k])
+            f1.push(feats.c1[k])
+            f2.push(feats.c2[k])
+        }
+        let m_cnt = idx.len()
+        let j_ref: Vec<f64> = [0.0 for _ in 0..m_cnt * 24]
+        for mi in 0..m_cnt {
+            let k = idx[mi]
+            let u = u_s[mi]
+            let v = v_s[mi]
+            fill_sl3_jac_row(du0[k] * su, dv0[k] * sv, u, v, CH_W[0], mut j_ref, mi * 24 + 0)
+            fill_sl3_jac_row(du1[k] * su, dv1[k] * sv, u, v, CH_W[1], mut j_ref, mi * 24 + 8)
+            fill_sl3_jac_row(du2[k] * su, dv2[k] * sv, u, v, CH_W[2], mut j_ref, mi * 24 + 16)
+        }
+        levels.push(PyrLevel { w: lw, h: lh, t_lvl, idx, u: u_s, v: v_s, f0, f1, f2, j_ref })
+    }
+    PlanarTemplate { w, h, box_corners, t_norm, h_ref, levels }
+}
+
+pub fn PlanarTemplate.corners(tmpl: PlanarTemplate, h_norm_to_4k: Mat3) -> Quad {
+    let c_norm = Quad.project(tmpl.t_norm, tmpl.box_corners)
+    Quad.project(h_norm_to_4k, c_norm)
+}
+
+/// Coarse-to-fine ESM on SL(3) with Tukey biweight IRLS + MAD scale.
+pub fn PlanarTemplate.align(tmpl: PlanarTemplate, pyr: GrayPyramid, h_init: Mat3) -> (Mat3, AlignMetrics) {
+    let h = h_init
+    let last = AlignMetrics { inlier_share: 0.0, ncc: 0.0, mad: 99.0, vis_share: 0.0, ok: false }
+    let max_iters: [u64; 3] = [6, 8, 10]
+    let order: [u64; 3] = [2, 1, 0]
+    for li in 0..3u64 {
+        let lvl_idx = order[li]
+        let lv = tmpl.levels[lvl_idx]
+        let iters = max_iters[lvl_idx]
+        let m_cnt = lv.idx.len()
+        if m_cnt < 30 { return (h, last) }
+        let c4 = tmpl.corners(h)
+        let bad = false
+        for ci in 0..4u64 {
+            if c4.c[ci].x.abs() > 60000.0 || c4.c[ci].y.abs() > 60000.0 || c4.c[ci].x.is_nan() { bad = true }
+        }
+        if bad { return (h, last) }
+
+        let su = lv.w.to_f64() * 0.5 * 0.125
+        let sv = lv.h.to_f64() * 0.5 * 0.125
+        let last_inl = 0u64
+        let last_vis = 0u64
+        let last_mad = 99.0
+        let last_ncc = 0.0
+
+        for it in 0..iters {
+            let h_lvl = h.mul(lv.t_lvl)
+            let use_bicubic = lvl_idx == 0 && it + 2 >= iters
+            let (warped, in_img) = warp_patch(pyr, h_lvl, lv.w, lv.h, use_bicubic)
+            let vis_cnt = 0u64
+            for mi in 0..m_cnt { if in_img[lv.idx[mi]] { vis_cnt += 1 } }
+            let vis_share = vis_cnt.to_f64() / m_cnt.to_f64()
+            if vis_cnt < std.num.max(40, m_cnt / 10) { return (h, last) }
+
+            let feats = compute_features(warped.view_of(), lv.w, lv.h)
+            let use_esm = lvl_idx > 0 || it + 2 < iters
+            let empty_v: Vec<f64> = []
+            let (du0, dv0) = if use_esm { sobel_xy(feats.c0.view_of(), lv.w, lv.h, 1.0) } else { (empty_v.clone(), empty_v.clone()) }
+            let (du1, dv1) = if use_esm { sobel_xy(feats.c1.view_of(), lv.w, lv.h, 1.0) } else { (empty_v.clone(), empty_v.clone()) }
+            let (du2, dv2) = if use_esm { sobel_xy(feats.c2.view_of(), lv.w, lv.h, 1.0) } else { (empty_v.clone(), empty_v.clone()) }
+
+            let r_norms: Vec<f64> = []
+            let all_r_norm: Vec<f64> = [0.0 for _ in 0..m_cnt]
+            for mi in 0..m_cnt {
+                let k = lv.idx[mi]
+                if !in_img[k] { continue }
+                let e0 = (lv.f0[mi] - feats.c0[k]) * CH_W[0]
+                let e1 = (lv.f1[mi] - feats.c1[k]) * CH_W[1]
+                let e2 = (lv.f2[mi] - feats.c2[k]) * CH_W[2]
+                let rn = (e0 * e0 + e1 * e1 + e2 * e2).sqrt()
+                all_r_norm[mi] = rn
+                r_norms.push(rn)
+            }
+            let mad = median_f64(r_norms.view_of())
+            let sigma = (1.4826 * mad).max(0.16)
+            let inv_c = 1.0 / (4.685 * sigma)
+
+            let h_mat = [0.0f64; 64]
+            let b_vec = [0.0f64; 8]
+            let inl_cnt = 0u64
+            let jc_buf: Vec<f64> = [0.0 for _ in 0..24]
+            let j_row = [0.0f64; 8]
+
+            let ncc_ab = 0.0
+            let ncc_aa = 0.0
+            let ncc_bb = 0.0
+
+            for mi in 0..m_cnt {
+                let k = lv.idx[mi]
+                if !in_img[k] { continue }
+                let u_t = all_r_norm[mi] * inv_c
+                if u_t >= 1.0 { continue }
+                let t2 = 1.0 - u_t * u_t
+                let wt = t2 * t2
+                if wt <= 0.05 { continue }
+                if wt > 0.1 {
+                    inl_cnt += 1
+                    let a0 = lv.f0[mi]
+                    let b0 = feats.c0[k]
+                    ncc_ab += a0 * b0
+                    ncc_aa += a0 * a0
+                    ncc_bb += b0 * b0
+                }
+                let r_c = [
+                    (lv.f0[mi] - feats.c0[k]) * CH_W[0],
+                    (lv.f1[mi] - feats.c1[k]) * CH_W[1],
+                    (lv.f2[mi] - feats.c2[k]) * CH_W[2],
+                ]
+                if use_esm {
+                    let u = lv.u[mi]
+                    let v = lv.v[mi]
+                    fill_sl3_jac_row(du0[k] * su, dv0[k] * sv, u, v, CH_W[0], mut jc_buf, 0)
+                    fill_sl3_jac_row(du1[k] * su, dv1[k] * sv, u, v, CH_W[1], mut jc_buf, 8)
+                    fill_sl3_jac_row(du2[k] * su, dv2[k] * sv, u, v, CH_W[2], mut jc_buf, 16)
+                }
+                let base_ref = mi * 24
+                for c in 0..3u64 {
+                    let rc = r_c[c]
+                    let off = c * 8
+                    for p in 0..8u64 {
+                        let jr = lv.j_ref[base_ref + off + p]
+                        j_row[p] = if use_esm { 0.5 * (jr + jc_buf[off + p]) } else { jr }
+                    }
+                    for p in 0..8u64 {
+                        let wjp = wt * j_row[p]
+                        b_vec[p] += wjp * rc
+                        for q in p..8u64 {
+                            h_mat[p * 8 + q] += wjp * j_row[q]
+                        }
+                    }
+                }
+            }
+            if inl_cnt < 35 { return (h, last) }
+            // Mirror upper triangle & apply Levenberg-Marquardt damping + partial-visibility conditioning
+            for p in 0..8u64 {
+                for q in 0..p { h_mat[p * 8 + q] = h_mat[q * 8 + p] }
+                let diag = h_mat[p * 8 + p].max(1.0e-6)
+                let damp = 1.0e-3 * diag + 1.0e-4
+                if vis_share < 0.60 && p >= 4 {
+                    let boost = (0.60 - vis_share) * 8.0
+                    damp += boost * diag * 0.05 + boost * 5.0
+                }
+                h_mat[p * 8 + p] += damp
+            }
+            let dp = solve_spd_8(h_mat, b_vec) ?? return (h, last)
+            let sn = 0.0
+            for p in 0..8u64 { sn += dp[p] * dp[p] }
+            let step_norm = sn.sqrt()
+            if step_norm > 0.35 {
+                let sc = 0.35 / step_norm
+                for p in 0..8u64 { dp[p] *= sc }
+            }
+            h = h.mul(exp_sl3(dp)).normalize_h()
+            last_inl = inl_cnt
+            last_vis = vis_cnt
+            last_mad = mad
+            last_ncc = ncc_ab / (ncc_aa.sqrt() * ncc_bb.sqrt() + 1.0e-9)
+            if step_norm < 8.0e-5 { break }
+        }
+        if lvl_idx == 0 {
+            let vis_share = last_vis.to_f64() / m_cnt.to_f64()
+            let inl_share = last_inl.to_f64() / std.num.max(last_vis, 1).to_f64()
+            let ok = inl_share > 0.24 && last_ncc > 0.48 && vis_share > 0.16 && last_inl >= 60
+            last = AlignMetrics { inlier_share: inl_share, ncc: last_ncc, mad: last_mad, vis_share, ok }
+        }
+    }
+    (h, last)
+}
+
+pub struct Sl3TrackResult {
+    pub h_frames: Vec<Mat3>
+    pub corners: Vec<Quad>
+    pub metrics: Vec<AlignMetrics>
+    pub tmpl: PlanarTemplate
+}
+
+/// Runs bidirectional multi-scale ESM-SL(3) tracking across `pyrs[0..N]` anchored at `ref_i`,
+/// using camera rotation priors `r_cam[0..N]` (camera-to-world) and intrinsics `k_mat`.
+pub fn track_esm_sl3(
+    pyrs: [GrayPyramid],
+    r_cam: [Mat3],
+    k_mat: Mat3,
+    ref_i: u64,
+    q_ref: Quad,
+    target_w: u64,
+) -> Sl3TrackResult fails { Problem } {
+    let n = pyrs.len()
+    if ref_i >= n { fail problem("ref_i ($ref_i) >= frame count ($n)") }
+    let ki = k_mat.inv()
+    let tmpl = PlanarTemplate.build(pyrs[ref_i], q_ref, target_w)?
+    let h_frames: Vec<Mat3> = [Mat3.identity() for _ in 0..n]
+    let metrics: Vec<AlignMetrics> = [AlignMetrics { inlier_share: 0.0, ncc: 0.0, mad: 99.0, vis_share: 0.0, ok: false } for _ in 0..n]
+    h_frames[ref_i] = tmpl.h_ref
+    metrics[ref_i] = AlignMetrics { inlier_share: 1.0, ncc: 1.0, mad: 0.0, vis_share: 1.0, ok: true }
+
+    let dirs: [i64; 2] = [1, -1]
+    for d_idx in 0..2u64 {
+        let dir = dirs[d_idx]
+        let h_prev = tmpl.h_ref
+        let h_prev2: Option<Mat3> = .None
+        let lost = 0u64
+        let i_signed = ref_i.to_i64() + dir
+        while i_signed >= 0 && i_signed < n.to_i64() {
+            let i = i_signed.to_u64()
+            let prv = (i_signed - dir).to_u64()
+            let h_rot = k_mat.mul(r_cam[i].transpose()).mul(r_cam[prv]).mul(ki)
+            let h_pred = h_rot.mul(h_prev)
+            if h_prev2 is .Some(hp2) && lost == 0 {
+                let prv2 = (i_signed - 2 * dir).to_u64()
+                let h_rot_p = k_mat.mul(r_cam[prv].transpose()).mul(r_cam[prv2]).mul(ki)
+                let dh = h_rot_p.mul(hp2).inv().mul(h_prev)
+                let dh_log = dh.minus(Mat3.identity())
+                if dh_log.frob_norm() < 0.12 {
+                    h_pred = h_pred.mul(Mat3.identity().plus(dh_log.scaled(0.65)))
+                }
+            }
+            h_pred = h_pred.normalize_h()
+            let (h_opt, met) = tmpl.align(pyrs[i], h_pred)
+            if met.ok {
+                // Close any occluded gap from the far side too!
+                if lost > 0 {
+                    let hb = h_opt
+                    for kb in 1..=lost {
+                        let js = i_signed - dir * kb.to_i64()
+                        if js < 0 || js >= n.to_i64() { break }
+                        let j = js.to_u64()
+                        let jp = (js + dir).to_u64()
+                        let hpb = k_mat.mul(r_cam[j].transpose()).mul(r_cam[jp]).mul(ki).mul(hb).normalize_h()
+                        let (hob, mb) = tmpl.align(pyrs[j], hpb)
+                        if mb.ok && mb.ncc > metrics[j].ncc {
+                            h_frames[j] = hob
+                            metrics[j] = mb
+                            hb = hob
+                        } else {
+                            break
+                        }
+                    }
+                }
+                h_frames[i] = h_opt
+                metrics[i] = met
+                h_prev2 = if lost == 0 { .Some(h_prev) } else { .None }
+                h_prev = h_opt
+                lost = 0
+            } else {
+                h_frames[i] = h_pred
+                metrics[i] = met
+                h_prev2 = .None
+                h_prev = h_pred
+                lost += 1
+            }
+            i_signed += dir
+        }
+    }
+    let corners: Vec<Quad> = [tmpl.corners(h_frames[i]) for i in 0..n]
+    Sl3TrackResult { h_frames, corners, metrics, tmpl }
+}

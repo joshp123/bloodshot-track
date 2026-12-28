@@ -1,0 +1,553 @@
+/// Global Non-Causal 6-DoF IMU + Rolling-Shutter Plane Bundle Adjustment (pure Blood f64).
+/// Optimizes ONE shared 3D plane normal `N` (2 DoF), ONE clip-global IMU mounting offset `Q_off` (3 DoF),
+/// rolling-shutter readout `rs_s`, per-frame camera translation `C_i` (with zero-lag physical gait
+/// acceleration prior that bridges full occlusions & offscreen exits), and tight per-frame IMU residual `dw_i`.
+namespace bloodshot_track
+
+pub struct PlanePoseResult {
+    pub plane_normal: Vec3
+    pub q_off: Vec3
+    pub rs_s: f64
+    pub c_frames: Vec<Vec3>
+    pub dw_frames: Vec<Vec3>
+    pub corners_ba: Vec<Quad>
+    pub corners_hybrid: Vec<Quad>
+    pub m_ref: Mat3
+    pub tilt_deg: f64
+    pub median_dw_deg: f64
+}
+
+priv fn huber_weight(r_abs: f64, delta: f64) -> f64 {
+    if r_abs <= delta { 1.0 } else { delta / r_abs }
+}
+
+priv fn normal_from_ab(ray_mid: Vec3, ray_center: Vec3, e1: Vec3, e2: Vec3, a: f64, b: f64) -> Vec3 {
+    let nv = ray_mid.plus(e1.scaled(a)).plus(e2.scaled(b))
+    let denom = nv.dot(ray_center)
+    nv.scaled(1.0 / if denom.abs() < 1.0e-9 { 1.0 } else { denom })
+}
+
+priv fn project_grid_pt(
+    r_cam_i: Mat3,
+    omega_i: Vec3,
+    ray_g: Vec3,
+    obs_y_ig: Vec2,
+    nv: Vec3,
+    q_mat: Mat3,
+    rs: f64,
+    ci: Vec3,
+    dwi: Vec3,
+    fx: f64,
+    cx: f64,
+    cy: f64,
+    img_hf: f64,
+) -> Vec2 {
+    let r_eff = r_cam_i.mul(q_mat).mul(spin(dwi))
+    let wg = ray_g.dot(nv)
+    let pw = ray_g.minus(ci.scaled(wg))
+    let pc = r_eff.transpose().apply(pw)
+    if rs > 1.0e-6 {
+        let rf = (obs_y_ig.y / img_hf) - 0.5
+        let ang = omega_i.scaled(rs * rf)
+        pc = pc.minus(ang.cross(pc))
+    }
+    let z = pc.z.max(0.05)
+    Vec2 { x: fx * pc.x / z + cx, y: fx * pc.y / z + cy }
+}
+
+priv fn init_c_for_normal(
+    n: u64,
+    ref_i: u64,
+    nv: Vec3,
+    r_cam: [Mat3],
+    rays_grid: [Vec3],
+    obs_y: [Vec2],
+    obs_in: [bool],
+    obs_w: [f64],
+    fx: f64,
+    cx: f64,
+    cy: f64,
+) -> Vec<Vec3> {
+    let c_est: Vec<Vec3> = [V3_ZERO for _ in 0..n]
+    let valid: Vec<bool> = [false for _ in 0..n]
+    valid[ref_i] = true
+    for i in 0..n {
+        if i == ref_i || obs_w[i] <= 0.0 { continue }
+        let rn = r_cam[i]
+        let r_c0 = Vec3 { x: rn.m[0], y: rn.m[3], z: rn.m[6] }
+        let r_c1 = Vec3 { x: rn.m[1], y: rn.m[4], z: rn.m[7] }
+        let r_c2 = Vec3 { x: rn.m[2], y: rn.m[5], z: rn.m[8] }
+        let ata = Mat3.zero()
+        let atb = V3_ZERO
+        let cnt = 0u64
+        for g in 0..25u64 {
+            if !obs_in[i * 25 + g] { continue }
+            let pt = obs_y[i * 25 + g]
+            let u = (pt.x - cx) / fx
+            let v = (pt.y - cy) / fx
+            let qv = rays_grid[g]
+            let wk = qv.dot(nv)
+            let a0 = r_c0.minus(r_c2.scaled(u)).scaled(wk)
+            let a1 = r_c1.minus(r_c2.scaled(v)).scaled(wk)
+            let b0 = r_c0.minus(r_c2.scaled(u)).dot(qv)
+            let b1 = r_c1.minus(r_c2.scaled(v)).dot(qv)
+            let rows = [a0, a1]
+            let rhs = [b0, b1]
+            for k in 0..2u64 {
+                let rv = rows[k]
+                let rb = rhs[k]
+                let arr = [rv.x, rv.y, rv.z]
+                for r in 0..3u64 {
+                    for c in 0..3u64 { ata.m[r * 3 + c] += arr[r] * arr[c] }
+                }
+                atb = atb.plus(rv.scaled(rb))
+            }
+            cnt += 1
+        }
+        if cnt >= 6 {
+            ata.m[0] += 1.0e-6; ata.m[4] += 1.0e-6; ata.m[8] += 1.0e-6
+            if solve_3x3(ata, atb) is .Some(cv) {
+                if cv.length() < 1.5 {
+                    c_est[i] = cv
+                    valid[i] = true
+                }
+            }
+        }
+    }
+    let v_idx: Vec<u64> = []
+    for i in 0..n { if valid[i] { v_idx.push(i) } }
+    if v_idx.len() >= 2 {
+        for i in 0..n {
+            if valid[i] { continue }
+            if i <= v_idx[0] {
+                c_est[i] = c_est[v_idx[0]]
+            } else if i >= v_idx[v_idx.len() - 1] {
+                c_est[i] = c_est[v_idx[v_idx.len() - 1]]
+            } else {
+                let lo = 0u64
+                for k in 0..v_idx.len() {
+                    if v_idx[k] < i { lo = k } else { break }
+                }
+                let ia = v_idx[lo]
+                let ib = v_idx[lo + 1]
+                let f = (i - ia).to_f64() / (ib - ia).to_f64()
+                c_est[i] = c_est[ia].scaled(1.0 - f).plus(c_est[ib].scaled(f))
+            }
+        }
+    }
+    c_est
+}
+
+/// Solves a block-banded SPD linear system of size `n * 3` (half-bandwidth 8) via banded Cholesky in O(N) time.
+priv fn solve_banded_3n(n: u64, move a_in: Vec<f64>, move b_in: Vec<f64>) -> Vec<f64> {
+    let a_band = a_in
+    let b = b_in
+    let dim = 3 * n
+    let bw = 8u64
+    let stride = bw + 1
+    for i in 0..dim {
+        let diag = a_band[i * stride]
+        let lii = if diag > 1.0e-12 { diag.sqrt() } else { 1.0e-6 }
+        a_band[i * stride] = lii
+        let inv = 1.0 / lii
+        let k_max = std.num.min(bw, dim - 1 - i)
+        for k in 1..=k_max {
+            a_band[i * stride + k] *= inv
+        }
+        for k in 1..=k_max {
+            let lik = a_band[i * stride + k]
+            if lik == 0.0 { continue }
+            let r = i + k
+            for j in k..=k_max {
+                a_band[r * stride + (j - k)] -= lik * a_band[i * stride + j]
+            }
+        }
+    }
+    for i in 0..dim {
+        let yi = b[i] / a_band[i * stride]
+        b[i] = yi
+        let k_max = std.num.min(bw, dim - 1 - i)
+        for k in 1..=k_max {
+            b[i + k] -= a_band[i * stride + k] * yi
+        }
+    }
+    let i = dim
+    while i > 0 {
+        i -= 1
+        let sum = b[i]
+        let k_max = std.num.min(bw, dim - 1 - i)
+        for k in 1..=k_max {
+            sum -= a_band[i * stride + k] * b[i + k]
+        }
+        b[i] = sum / a_band[i * stride]
+    }
+    b
+}
+
+/// Runs Global Non-Causal 6-DoF IMU + Rolling-Shutter Plane BA from dense ESM-SL(3) observations.
+pub fn solve_6dof_plane_ba(
+    sl3: Sl3TrackResult,
+    r_cam: [Mat3],
+    k_mat: Mat3,
+    img_w: u64,
+    img_h: u64,
+    fps: f64,
+    ref_i: u64,
+    fixed_rs_s: Option<f64>,
+) -> PlanePoseResult {
+    let n = r_cam.len()
+    let ki = k_mat.inv()
+    let fx = k_mat.m[0]
+    let cx = k_mat.m[2]
+    let cy = k_mat.m[5]
+    let dt = 1.0 / fps.max(1.0)
+    let tmpl = sl3.tmpl
+    let m_ref = r_cam[ref_i].mul(ki).mul(tmpl.h_ref)
+
+    let bx0 = tmpl.box_corners.c[0].x
+    let bx1 = tmpl.box_corners.c[1].x
+    let by0 = tmpl.box_corners.c[0].y
+    let by1 = tmpl.box_corners.c[3].y
+    let grid_norm: Vec<Vec2> = []
+    let rays_grid: Vec<Vec3> = []
+    for gy in 0..5u64 {
+        let py = by0 + (by1 - by0) * (gy.to_f64() / 4.0)
+        for gx in 0..5u64 {
+            let px = bx0 + (bx1 - bx0) * (gx.to_f64() / 4.0)
+            let pn = tmpl.t_norm.project(Vec2 { x: px, y: py })
+            grid_norm.push(pn)
+            rays_grid.push(m_ref.apply(Vec3 { x: pn.x, y: pn.y, z: 1.0 }))
+        }
+    }
+    let ray_center = m_ref.apply(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    let ray_mid = ray_center.normalized()
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let e1 = up.cross(ray_mid).normalized()
+    let e2 = ray_mid.cross(e1).normalized()
+
+    let omega: Vec<Vec3> = [V3_ZERO for _ in 0..n]
+    for i in 0..n {
+        let i0 = if i > 0 { i - 1 } else { 0 }
+        let i1 = std.num.min(i + 1, n - 1)
+        let span = std.num.max(1, i1 - i0).to_f64() * dt
+        omega[i] = log_so3(r_cam[i0].transpose().mul(r_cam[i1])).scaled(1.0 / span)
+    }
+
+    let obs_y: Vec<Vec2> = []
+    let obs_in: Vec<bool> = []
+    let obs_w: Vec<f64> = []
+    let w_lim = img_w.to_f64() - 24.0
+    let h_lim = img_h.to_f64() - 24.0
+    for i in 0..n {
+        let met = sl3.metrics[i]
+        let wi = if met.ok { (met.inlier_share * met.ncc.max(0.0)).max(0.05).sqrt() } else { 0.0 }
+        obs_w.push(wi)
+        for g in 0..25u64 {
+            let pt = sl3.h_frames[i].project(grid_norm[g])
+            obs_y.push(pt)
+            obs_in.push(met.ok && pt.x > 24.0 && pt.x < w_lim && pt.y > 24.0 && pt.y < h_lim)
+        }
+    }
+
+    let best_a = 0.0
+    let best_b = 0.0
+    let best_err = 1.0e18
+    let tries: [f64; 5] = [-0.9, -0.45, 0.0, 0.45, 0.9]
+    for ti in 0..5u64 {
+        let nv = normal_from_ab(ray_mid, ray_center, e1, e2, tries[ti], 0.0)
+        let ct = init_c_for_normal(n, ref_i, nv, r_cam, rays_grid.view_of(), obs_y.view_of(), obs_in.view_of(), obs_w.view_of(), fx, cx, cy)
+        let errs: Vec<f64> = []
+        let step = std.num.max(1, n / 30)
+        let i = 0u64
+        while i < n {
+            if obs_w[i] > 0.0 {
+                let rn = r_cam[i]
+                let f_errs: Vec<f64> = []
+                for g in 0..25u64 {
+                    if !obs_in[i * 25 + g] { continue }
+                    let wg = rays_grid[g].dot(nv)
+                    let pw = rays_grid[g].minus(ct[i].scaled(wg))
+                    let pc = rn.transpose().apply(pw)
+                    let z = pc.z.max(0.02)
+                    let px = fx * pc.x / z + cx
+                    let py = fx * pc.y / z + cy
+                    let o = obs_y[i * 25 + g]
+                    f_errs.push(((px - o.x) * (px - o.x) + (py - o.y) * (py - o.y)).sqrt())
+                }
+                if !f_errs.is_empty() { errs.push(median_f64(f_errs.view_of())) }
+            }
+            i += step
+        }
+        let me = if errs.is_empty() { 1.0e18 } else { median_f64(errs.view_of()) }
+        if me < best_err { best_err = me; best_a = tries[ti] }
+    }
+
+    let ab_a = best_a
+    let ab_b = best_b
+    let q_off = V3_ZERO
+    let rs_s = fixed_rs_s ?? 0.012
+    let c_frames = init_c_for_normal(n, ref_i, normal_from_ab(ray_mid, ray_center, e1, e2, ab_a, ab_b), r_cam, rays_grid.view_of(), obs_y.view_of(), obs_in.view_of(), obs_w.view_of(), fx, cx, cy)
+    let dw_frames: Vec<Vec3> = [V3_ZERO for _ in 0..n]
+
+    let rot_sigma = radians(0.10)
+    let acc_sigma = 0.0025
+    let inv_acc2 = 1.0 / (acc_sigma * acc_sigma)
+    let inv_rot2 = 1.0 / (rot_sigma * rot_sigma)
+    let img_hf = img_h.to_f64()
+    let bw = 8u64
+    let stride = bw + 1
+
+    for _outer in 0..10u64 {
+        let nv = normal_from_ab(ray_mid, ray_center, e1, e2, ab_a, ab_b)
+        let q_mat = spin(q_off)
+
+        // Step A: Banded 3N x 3N solve for dC_0..dC_{N-1}
+        let a_band: Vec<f64> = [0.0 for _ in 0..(3 * n) * stride]
+        let rhs: Vec<f64> = [0.0 for _ in 0..(3 * n)]
+        for i in 0..n {
+            if i == ref_i {
+                let b0 = i * 3
+                a_band[b0 * stride] += 1.0e8
+                a_band[(b0 + 1) * stride] += 1.0e8
+                a_band[(b0 + 2) * stride] += 1.0e8
+                rhs[b0] -= 1.0e8 * c_frames[i].x
+                rhs[b0 + 1] -= 1.0e8 * c_frames[i].y
+                rhs[b0 + 2] -= 1.0e8 * c_frames[i].z
+            }
+            if obs_w[i] <= 0.0 { continue }
+            let r_eff = r_cam[i].mul(q_mat).mul(spin(dw_frames[i]))
+            let rt = r_eff.transpose()
+            let wi2 = obs_w[i] * obs_w[i]
+            let b0 = i * 3
+            for g in 0..25u64 {
+                if !obs_in[i * 25 + g] { continue }
+                let wg = rays_grid[g].dot(nv)
+                let pw = rays_grid[g].minus(c_frames[i].scaled(wg))
+                let pc = rt.apply(pw)
+                if rs_s > 1.0e-6 {
+                    let rf = (obs_y[i * 25 + g].y / img_hf) - 0.5
+                    pc = pc.minus(omega[i].scaled(rs_s * rf).cross(pc))
+                }
+                let z = pc.z.max(0.05)
+                let inv_z = 1.0 / z
+                let px = fx * pc.x * inv_z + cx
+                let py = fx * pc.y * inv_z + cy
+                let o = obs_y[i * 25 + g]
+                let ex = o.x - px
+                let ey = o.y - py
+                let err = (ex * ex + ey * ey).sqrt()
+                let w_rob = wi2 * huber_weight(err, 1.5)
+                let d0 = Vec3 { x: rt.m[0], y: rt.m[1], z: rt.m[2] }
+                let d1 = Vec3 { x: rt.m[3], y: rt.m[4], z: rt.m[5] }
+                let d2 = Vec3 { x: rt.m[6], y: rt.m[7], z: rt.m[8] }
+                let jx = d0.scaled(-wg * fx * inv_z).plus(d2.scaled(wg * fx * pc.x * inv_z * inv_z))
+                let jy = d1.scaled(-wg * fx * inv_z).plus(d2.scaled(wg * fx * pc.y * inv_z * inv_z))
+                let jxa = [jx.x, jx.y, jx.z]
+                let jya = [jy.x, jy.y, jy.z]
+                for r in 0..3u64 {
+                    rhs[b0 + r] += w_rob * (jxa[r] * ex + jya[r] * ey)
+                    for c in r..3u64 {
+                        a_band[(b0 + r) * stride + (c - r)] += w_rob * (jxa[r] * jxa[c] + jya[r] * jya[c])
+                    }
+                }
+            }
+            a_band[b0 * stride] += 1.0e-3
+            a_band[(b0 + 1) * stride] += 1.0e-3
+            a_band[(b0 + 2) * stride] += 1.0e-3
+        }
+        if n >= 3 {
+            let coefs: [f64; 3] = [1.0, -2.0, 1.0]
+            for i in 0..(n - 2) {
+                let res = c_frames[i].minus(c_frames[i + 1].scaled(2.0)).plus(c_frames[i + 2])
+                let ra = [res.x, res.y, res.z]
+                for a_k in 0..3u64 {
+                    let row_blk = (i + a_k) * 3
+                    let ca = coefs[a_k]
+                    for axis in 0..3u64 { rhs[row_blk + axis] -= inv_acc2 * ca * ra[axis] }
+                    for b_k in a_k..3u64 {
+                        let col_blk = (i + b_k) * 3
+                        let val = inv_acc2 * ca * coefs[b_k]
+                        for axis in 0..3u64 {
+                            let r = row_blk + axis
+                            let c = col_blk + axis
+                            a_band[r * stride + (c - r)] += val
+                        }
+                    }
+                }
+            }
+        }
+        let dc = solve_banded_3n(n, move a_band, move rhs)
+        for i in 0..n {
+            c_frames[i] = Vec3 {
+                x: c_frames[i].x + dc[i * 3],
+                y: c_frames[i].y + dc[i * 3 + 1],
+                z: c_frames[i].z + dc[i * 3 + 2],
+            }
+        }
+
+        // Step B: Per-frame tight IMU residual dw_i (3x3 GN)
+        for i in 0..n {
+            if obs_w[i] <= 0.0 { continue }
+            let wi2 = obs_w[i] * obs_w[i]
+            let h3 = Mat3.diag(inv_rot2 + 1.0e-3, inv_rot2 + 1.0e-3, inv_rot2 + 1.0e-3)
+            let b3 = dw_frames[i].scaled(-inv_rot2)
+            let eps = 1.0e-5
+            let axes = [Vec3 { x: eps, y: 0.0, z: 0.0 }, Vec3 { x: 0.0, y: eps, z: 0.0 }, Vec3 { x: 0.0, y: 0.0, z: eps }]
+            for g in 0..25u64 {
+                if !obs_in[i * 25 + g] { continue }
+                let o = obs_y[i * 25 + g]
+                let p0 = project_grid_pt(r_cam[i], omega[i], rays_grid[g], o, nv, q_mat, rs_s, c_frames[i], dw_frames[i], fx, cx, cy, img_hf)
+                let ex = o.x - p0.x
+                let ey = o.y - p0.y
+                let w_rob = wi2 * huber_weight((ex * ex + ey * ey).sqrt(), 1.5)
+                let px_d = [0.0f64; 3]
+                let py_d = [0.0f64; 3]
+                for k in 0..3u64 {
+                    let pk = project_grid_pt(r_cam[i], omega[i], rays_grid[g], o, nv, q_mat, rs_s, c_frames[i], dw_frames[i].plus(axes[k]), fx, cx, cy, img_hf)
+                    px_d[k] = (pk.x - p0.x) / eps
+                    py_d[k] = (pk.y - p0.y) / eps
+                }
+                for r in 0..3u64 {
+                    for c in 0..3u64 { h3.m[r * 3 + c] += w_rob * (px_d[r] * px_d[c] + py_d[r] * py_d[c]) }
+                }
+                b3 = b3.plus(Vec3 {
+                    x: w_rob * (px_d[0] * ex + py_d[0] * ey),
+                    y: w_rob * (px_d[1] * ex + py_d[1] * ey),
+                    z: w_rob * (px_d[2] * ex + py_d[2] * ey),
+                })
+            }
+            if solve_3x3(h3, b3) is .Some(ddw) {
+                let cand = dw_frames[i].plus(ddw)
+                dw_frames[i] = Vec3 {
+                    x: cand.x.clamp(-0.025, 0.025),
+                    y: cand.y.clamp(-0.025, 0.025),
+                    z: cand.z.clamp(-0.025, 0.025),
+                }
+            }
+        }
+
+        // Step C: Global 6x6 update of [ab_a, ab_b, q_off.x, q_off.y, q_off.z, rs_s]
+        let n_g = if fixed_rs_s is .Some(_) { 5u64 } else { 6u64 }
+        let hg: Vec<f64> = [0.0 for _ in 0..n_g * n_g]
+        let bg: Vec<f64> = [0.0 for _ in 0..n_g]
+        let step_f = std.num.max(1, n / 80)
+        let e = 1.0e-4
+        let i = 0u64
+        while i < n {
+            if obs_w[i] > 0.0 {
+                let wi2 = obs_w[i] * obs_w[i]
+                for g in 0..25u64 {
+                    if !obs_in[i * 25 + g] { continue }
+                    let o = obs_y[i * 25 + g]
+                    let p0 = project_grid_pt(r_cam[i], omega[i], rays_grid[g], o, nv, q_mat, rs_s, c_frames[i], dw_frames[i], fx, cx, cy, img_hf)
+                    let ex = o.x - p0.x
+                    let ey = o.y - p0.y
+                    let w_rob = wi2 * huber_weight((ex * ex + ey * ey).sqrt(), 1.5)
+                    let jx = [0.0f64; 6]
+                    let jy = [0.0f64; 6]
+                    for k in 0..n_g {
+                        let nv_k = if k == 0 {
+                            normal_from_ab(ray_mid, ray_center, e1, e2, ab_a + e, ab_b)
+                        } else if k == 1 {
+                            normal_from_ab(ray_mid, ray_center, e1, e2, ab_a, ab_b + e)
+                        } else { nv }
+                        let q_k = if k == 2 {
+                            spin(Vec3 { x: q_off.x + e, y: q_off.y, z: q_off.z })
+                        } else if k == 3 {
+                            spin(Vec3 { x: q_off.x, y: q_off.y + e, z: q_off.z })
+                        } else if k == 4 {
+                            spin(Vec3 { x: q_off.x, y: q_off.y, z: q_off.z + e })
+                        } else { q_mat }
+                        let rs_k = if k == 5 { rs_s + e } else { rs_s }
+                        let pk = project_grid_pt(r_cam[i], omega[i], rays_grid[g], o, nv_k, q_k, rs_k, c_frames[i], dw_frames[i], fx, cx, cy, img_hf)
+                        jx[k] = (pk.x - p0.x) / e
+                        jy[k] = (pk.y - p0.y) / e
+                    }
+                    for r in 0..n_g {
+                        bg[r] += w_rob * (jx[r] * ex + jy[r] * ey)
+                        for c in 0..n_g { hg[r * n_g + c] += w_rob * (jx[r] * jx[c] + jy[r] * jy[c]) }
+                    }
+                }
+            }
+            i += step_f
+        }
+        for r in 0..n_g {
+            let d = hg[r * n_g + r].max(1.0)
+            hg[r * n_g + r] += 1.0e-2 * d + 1.0
+        }
+        if solve_linear(n_g, mut hg, mut bg) is .Some(dg) {
+            ab_a = (ab_a + dg[0].clamp(-0.25, 0.25)).clamp(-2.5, 2.5)
+            ab_b = (ab_b + dg[1].clamp(-0.25, 0.25)).clamp(-2.5, 2.5)
+            q_off = Vec3 {
+                x: (q_off.x + dg[2].clamp(-0.02, 0.02)).clamp(-0.08, 0.08),
+                y: (q_off.y + dg[3].clamp(-0.02, 0.02)).clamp(-0.08, 0.08),
+                z: (q_off.z + dg[4].clamp(-0.02, 0.02)).clamp(-0.08, 0.08),
+            }
+            if n_g == 6 {
+                rs_s = (rs_s + dg[5].clamp(-0.005, 0.005)).clamp(0.0, 0.022)
+            }
+        }
+    }
+
+    let n_opt = normal_from_ab(ray_mid, ray_center, e1, e2, ab_a, ab_b)
+    let q_opt = spin(q_off)
+    let c_norm = Quad.project(tmpl.t_norm, tmpl.box_corners)
+    let rays_c = [
+        m_ref.apply(Vec3 { x: c_norm.c[0].x, y: c_norm.c[0].y, z: 1.0 }),
+        m_ref.apply(Vec3 { x: c_norm.c[1].x, y: c_norm.c[1].y, z: 1.0 }),
+        m_ref.apply(Vec3 { x: c_norm.c[2].x, y: c_norm.c[2].y, z: 1.0 }),
+        m_ref.apply(Vec3 { x: c_norm.c[3].x, y: c_norm.c[3].y, z: 1.0 }),
+    ]
+    let w_c = [rays_c[0].dot(n_opt), rays_c[1].dot(n_opt), rays_c[2].dot(n_opt), rays_c[3].dot(n_opt)]
+
+    let corners_ba: Vec<Quad> = []
+    let corners_hybrid: Vec<Quad> = []
+    let dw_mags: Vec<f64> = []
+    for i in 0..n {
+        let r_eff = r_cam[i].mul(q_opt).mul(spin(dw_frames[i]))
+        let rt = r_eff.transpose()
+        let qc = [Vec2 { x: 0.0, y: 0.0 }; 4]
+        for k in 0..4u64 {
+            let pw = rays_c[k].minus(c_frames[i].scaled(w_c[k]))
+            let pc = rt.apply(pw)
+            if rs_s > 1.0e-6 {
+                let y_est = (fx * pc.y / pc.z.max(0.05) + cy).clamp(0.0, img_hf)
+                for _ in 0..2u64 {
+                    let rf = (y_est / img_hf) - 0.5
+                    let p_rs = pc.minus(omega[i].scaled(rs_s * rf).cross(pc))
+                    y_est = (fx * p_rs.y / p_rs.z.max(0.05) + cy).clamp(0.0, img_hf)
+                    pc = p_rs
+                }
+            }
+            let z = pc.z.max(0.05)
+            qc[k] = Vec2 { x: fx * pc.x / z + cx, y: fx * pc.y / z + cy }
+        }
+        let qba = Quad { c: qc }
+        corners_ba.push(qba)
+        let met = sl3.metrics[i]
+        let alpha = if met.ok && met.vis_share >= 0.45 {
+            1.0
+        } else if met.ok && met.vis_share >= 0.22 {
+            (met.vis_share - 0.22) / 0.23
+        } else {
+            0.0
+        }
+        let qsl = sl3.corners[i]
+        corners_hybrid.push(Quad {
+            c: [
+                qsl.c[0].scaled(alpha).plus(qba.c[0].scaled(1.0 - alpha)),
+                qsl.c[1].scaled(alpha).plus(qba.c[1].scaled(1.0 - alpha)),
+                qsl.c[2].scaled(alpha).plus(qba.c[2].scaled(1.0 - alpha)),
+                qsl.c[3].scaled(alpha).plus(qba.c[3].scaled(1.0 - alpha)),
+            ]
+        })
+        dw_mags.push(degrees(dw_frames[i].length()))
+    }
+    let nu = n_opt.normalized()
+    let tilt_deg = degrees((-nu.y).clamp(-1.0, 1.0).asin())
+    PlanePoseResult {
+        plane_normal: n_opt, q_off, rs_s,
+        c_frames, dw_frames, corners_ba, corners_hybrid,
+        m_ref, tilt_deg, median_dw_deg: median_f64(dw_mags.view_of())
+    }
+}

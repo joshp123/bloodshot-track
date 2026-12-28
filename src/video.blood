@@ -1,0 +1,93 @@
+/// Linear-type hardware-accelerated 4K VideoToolbox frame reader.
+/// Guarantees exact frame alignment (matching source frame index n) and zero leaked child processes.
+namespace bloodshot_track
+
+priv fn tool_path(env_var: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(env_var) is .Some(p) { return p }
+    fallback.clone()
+}
+
+/// Decodes exact source frames `[from_frame ..= to_frame]` as native-resolution 8-bit luma (`width * height` bytes each).
+pub fn decode_luma_range(
+    path: str,
+    width: u64,
+    height: u64,
+    fps: f64,
+    from_frame: u64,
+    to_frame: u64,
+) -> Vec<Vec<u8>> needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    if to_frame < from_frame { fail problem("to_frame ($to_frame) < from_frame ($from_frame)") }
+    let t_target = from_frame.to_f64() / fps
+    let t_lo = (t_target - 4.0).max(0.0)
+    let ffprobe = tool_path("FFPROBE", "ffprobe")
+    let probe_cmd = std.sys.Command {
+        program: ffprobe.clone(),
+        args: [
+            "-v", "error", "-select_streams", "v:0",
+            "-read_intervals", "$t_lo%${t_target + 0.1}",
+            "-show_entries", "packet=pts_time,flags",
+            "-of", "csv=p=0", path.clone()
+        ],
+        cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0
+    }
+    let done = std.sys.Process.run_status(probe_cmd) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot run ffprobe ($kind)"),
+    }
+    if !(done.status is .Code(0)) { fail problem("ffprobe failed on $path: ${done.stderr.trim()}") }
+
+    let kf_t = 0.0
+    for line in done.stdout.lines() {
+        let parts = line.trim().split(",")
+        if parts.len() >= 2 && parts[1].contains("K") {
+            if (try std.num.parse_f64(parts[0])).ok() is .Some(pt) {
+                if pt <= t_target + 1.0e-4 { kf_t = pt }
+            }
+        }
+    }
+    let kf_n = (kf_t * fps).round().to_u64()
+    let skip_n = if from_frame >= kf_n { from_frame - kf_n } else { 0 }
+    let n_out = to_frame - from_frame + 1
+
+    let ffmpeg = tool_path("FFMPEG", "ffmpeg")
+    let args: Vec<str> = [ffmpeg.clone(), "-v", "error", "-nostdin"]
+    if std.os.target() is .MacOs {
+        args.append_move(["-hwaccel", "videotoolbox"])
+    }
+    args.append_move([
+        "-ss", "${(kf_t - 0.001).max(0.0)}",
+        "-i", path.clone(),
+        "-vf", "select='gte(n,$skip_n)',setpts=PTS-STARTPTS",
+        "-frames:v", "$n_out",
+        "-pix_fmt", "gray",
+        "-f", "rawvideo", "-"
+    ])
+    let raw_cmd = std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(a)) for a in args])
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_stdout_raw(raw_cmd, opts) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot run ffmpeg ($kind)"),
+    }
+    let frame_bytes = width * height
+    let frames: Vec<Vec<u8>> = []
+    let buf = std.bytes.Bytes.new()
+    let err: Option<Problem> = .None
+    for _ in 0..n_out {
+        while buf.len() < frame_bytes {
+            let got = std.sys.ReadPipeChild.read_some(mut child, mut buf) catch {
+                std.sys.IoError { kind, .. } => {
+                    err = .Some(problem("reading decoded frames failed ($kind)"))
+                    break
+                },
+            }
+            if got == 0 {
+                err = .Some(problem("ffmpeg ended early after ${frames.len()} of $n_out frames on $path"))
+                break
+            }
+        }
+        if err is .Some(_) { break }
+        frames.push(buf.view_range(0, frame_bytes).to_vec())
+        buf.consume(frame_bytes)
+    }
+    std.sys.ReadPipeChild.abort(move child)
+    if err is .Some(p) { fail p }
+    frames
+}

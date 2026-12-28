@@ -1,0 +1,292 @@
+/// `bloodshot-track` CLI + MCP server: pure-Blood 6-DoF AR overlay tracker, DJI telemetry reader,
+/// `track-scene/1` / `.usda` / Resolve Fusion exporter, and every-frame QC verifier.
+namespace bloodshot_track
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command, ToolList)
+pub enum Tool {
+    /// Parses native MP4 camera telemetry (`djmd` ISO/exposure/focus + `dbgi` 50 Hz gimbal Euler) with zero ffprobe/Python.
+    Telemetry(TelemetryArgs)
+    /// Tracks a planar surface at native resolution using multi-scale ESM on SL(3) + Tukey IRLS + global 6-DoF IMU/RS plane BA, emitting `track-scene/1` JSON, optional Resolve Fusion `.setting`, OpenUSD `.usda`, and stabilized slit-scan QC.
+    TrackPlane(TrackPlaneArgs)
+    /// Runs the built-in synthetic sub-pixel conformance test (28 deg tilt, 2 Hz gait bob, 14% flicker, 40% occlusion).
+    SelfTest(SelfTestArgs)
+    /// Serves bloodshot-track tools over the Model Context Protocol (JSON-RPC on stdin/stdout).
+    Mcp
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct TelemetryArgs {
+    /// Path to source MP4 clip (e.g. DJI Osmo Pocket 4).
+    @cli.Command(positional: true)
+    pub input: str
+    /// Optional JSON output path for full per-frame telemetry.
+    @cli.Command(short: "o")
+    pub output: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct TrackPlaneArgs {
+    /// Path to source MP4 clip.
+    @cli.Command(positional: true)
+    pub input: str
+    /// Anchor identifier written into `track-scene/1` and Fusion nodes.
+    pub id: str = "sign_01"
+    /// First source frame index (inclusive).
+    pub from_frame: u64
+    /// Last source frame index (inclusive).
+    pub to_frame: u64
+    /// Seed reference frame index inside [from_frame..to_frame].
+    pub ref_frame: u64
+    /// Seed quad corners at `ref_frame` in source pixels: `x0,y0,x1,y1,x2,y2,x3,y3` (TL,TR,BR,BL).
+    pub quad: str
+    /// Calibrated focal length in pixels (default 2434.0 for 3840x2160 Osmo Pocket 4).
+    pub focal_px: f64 = 2434.0
+    /// Rolling-shutter readout in seconds (negative = estimate in BA, default 0.014 for 4K50).
+    pub rolling_shutter_s: f64 = 0.014
+    /// Template width in pixels (112..480, default 420).
+    pub template_w: u64 = 420
+    /// Output path for canonical `track-scene/1` JSON.
+    @cli.Command(short: "o")
+    pub output: str
+    /// Optional output path for Resolve Fusion CornerPositioner `.setting`.
+    pub fusion_out: Option<str> = .None
+    /// Optional output path for OpenUSD `.usda` camera + plane scene.
+    pub usd_out: Option<str> = .None
+    /// Optional output path for stabilized x-t slit-scan QC JPEG.
+    pub slit_out: Option<str> = .None
+}
+
+@derive(Copy, std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct SelfTestArgs {
+    /// Unused placeholder flag for zero-argument MCP invocation.
+    pub verbose: bool = false
+}
+
+priv fn parse_quad_csv(s: str) -> Quad fails { Problem } {
+    let parts = s.trim().split(",")
+    if parts.len() != 8 { fail problem("quad must have 8 comma-separated numbers (TL,TR,BR,BL), got ${parts.len()}") }
+    let vals: Vec<f64> = []
+    for p in parts {
+        let v = (try std.num.parse_f64(p.trim())).ok() ?? fail problem("invalid quad coordinate: '$p'")
+        vals.push(v)
+    }
+    Quad {
+        c: [
+            Vec2 { x: vals[0], y: vals[1] },
+            Vec2 { x: vals[2], y: vals[3] },
+            Vec2 { x: vals[4], y: vals[5] },
+            Vec2 { x: vals[6], y: vals[7] },
+        ]
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { path } else { parts[parts.len() - 1].clone() }
+}
+
+pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    match tool {
+        .Telemetry(a) => {
+            let t0 = std.perf.now_ns()
+            let tel = ClipTelemetry.read_mp4(a.input)?
+            let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+            if a.output is .Some(out) {
+                let encoded = std.json.encode(tel)
+                std.sys.Fs.write(out, std.bytes.of_str(encoded)) catch {
+                    std.sys.IoError { kind, .. } => fail problem("cannot write $out ($kind)"),
+                }
+            }
+            let med_exp = if tel.frames.is_empty() { 0.0 } else { tel.frames[tel.frames.len() / 2].exposure_s }
+            let med_ang = if tel.frames.is_empty() { 180.0 } else { tel.frames[tel.frames.len() / 2].shutter_angle_deg }
+            "{\"clip\":${std.json.encode(basename(a.input))},\"width\":${tel.width},\"height\":${tel.height},\"fps\":[${tel.fps_num},${tel.fps_den}],\"frame_count\":${tel.frame_count},\"has_djmd\":${tel.has_djmd},\"has_dbgi\":${tel.has_dbgi},\"sample_exposure_s\":$med_exp,\"sample_shutter_angle_deg\":$med_ang,\"elapsed_ms\":${(ms * 10.0).round() / 10.0}}"
+        },
+        .TrackPlane(a) => {
+            let t0 = std.perf.now_ns()
+            let q_ref = parse_quad_csv(a.quad)?
+            let tel = ClipTelemetry.read_mp4_window(a.input, .Some((a.from_frame, a.to_frame)))?
+            let fps = tel.fps()
+            if a.ref_frame < a.from_frame || a.ref_frame > a.to_frame {
+                fail problem("ref_frame (${a.ref_frame}) must be inside [${a.from_frame}..${a.to_frame}]")
+            }
+            let n_frames = a.to_frame - a.from_frame + 1
+            let t_dec0 = std.perf.now_ns()
+            let raw_frames = decode_luma_range(a.input, tel.width, tel.height, fps, a.from_frame, a.to_frame)?
+            let dec_ms = (std.perf.now_ns() - t_dec0).to_f64() / 1.0e6
+
+            let t_pyr0 = std.perf.now_ns()
+            let pyrs: Vec<GrayPyramid> = []
+            for f in move raw_frames {
+                pyrs.push(GrayPyramid.build(tel.width, tel.height, move f))
+            }
+            let pyr_ms = (std.perf.now_ns() - t_pyr0).to_f64() / 1.0e6
+
+            let r_cam: Vec<Mat3> = []
+            let exposures: Vec<f64> = []
+            let angles: Vec<f64> = []
+            for i in 0..n_frames {
+                if i < tel.frames.len() && tel.has_dbgi {
+                    let ft = tel.frames[i]
+                    r_cam.push(ypr_to_mat3(ft.yaw_deg, ft.pitch_deg, ft.roll_deg))
+                    exposures.push(ft.exposure_s)
+                    angles.push(ft.shutter_angle_deg)
+                } else {
+                    r_cam.push(Mat3.identity())
+                    exposures.push(1.0 / (2.0 * fps))
+                    angles.push(180.0)
+                }
+            }
+            let cx = tel.width.to_f64() * 0.5
+            let cy = tel.height.to_f64() * 0.5
+            let k_mat = Mat3 { m: [a.focal_px, 0.0, cx, 0.0, a.focal_px, cy, 0.0, 0.0, 1.0] }
+            let ref_i = a.ref_frame - a.from_frame
+
+            let t_esm0 = std.perf.now_ns()
+            let sl3 = track_esm_sl3(pyrs.view_of(), r_cam.view_of(), k_mat, ref_i, q_ref, a.template_w)?
+            let esm_ms = (std.perf.now_ns() - t_esm0).to_f64() / 1.0e6
+
+            let t_ba0 = std.perf.now_ns()
+            let rs_opt: Option<f64> = if a.rolling_shutter_s >= 0.0 { .Some(a.rolling_shutter_s) } else { .None }
+            let pose = solve_6dof_plane_ba(sl3, r_cam.view_of(), k_mat, tel.width, tel.height, fps, ref_i, rs_opt)
+            let ba_ms = (std.perf.now_ns() - t_ba0).to_f64() / 1.0e6
+
+            let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), ref_i, a.slit_out)?
+
+            let scene = build_track_scene(
+                basename(a.input), a.id, tel.width, tel.height,
+                tel.fps_num, tel.fps_den, a.from_frame, a.ref_frame,
+                a.focal_px, cx, cy, r_cam.view_of(), exposures.view_of(), angles.view_of(), sl3, pose
+            )
+            std.sys.Fs.write(a.output, std.bytes.of_str(std.json.encode(scene))) catch {
+                std.sys.IoError { kind, .. } => fail problem("cannot write ${a.output} ($kind)"),
+            }
+            if a.fusion_out is .Some(fp) {
+                let setting = export_fusion_setting(scene, 0)?
+                std.sys.Fs.write(fp, std.bytes.of_str(setting)) catch {
+                    std.sys.IoError { kind, .. } => fail problem("cannot write $fp ($kind)"),
+                }
+            }
+            if a.usd_out is .Some(up) {
+                let usda = export_usda(scene, 0)?
+                std.sys.Fs.write(up, std.bytes.of_str(usda)) catch {
+                    std.sys.IoError { kind, .. } => fail problem("cannot write $up ($kind)"),
+                }
+            }
+            let total_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+            let esm_fps = (n_frames.to_f64() / (esm_ms / 1000.0).max(1.0e-6) * 10.0).round() / 10.0
+            "{\"id\":${std.json.encode(a.id)},\"frames\":$n_frames,\"ok_frames\":${qc.ok_frames},\"esm_fps\":$esm_fps,\"decode_ms\":${dec_ms.round()},\"pyramid_ms\":${pyr_ms.round()},\"esm_ms\":${esm_ms.round()},\"ba_ms\":${ba_ms.round()},\"total_ms\":${total_ms.round()},\"plane_tilt_deg\":${(pose.tilt_deg * 100.0).round() / 100.0},\"rs_ms\":${(pose.rs_s * 10000.0).round() / 10.0},\"median_dw_deg\":${(pose.median_dw_deg * 1000.0).round() / 1000.0},\"qc\":${std.json.encode(qc)}}"
+        },
+        .SelfTest(_) => {
+            let t0 = std.perf.now_ns()
+            let (med_sl3, p95_sl3, med_slip, med_ba) = run_synthetic_conformance()?
+            let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+            "{\"passed\":true,\"sl3_med_px\":${(med_sl3 * 1000.0).round() / 1000.0},\"sl3_p95_px\":${(p95_sl3 * 1000.0).round() / 1000.0},\"sl3_1f_slip_med_px\":${(med_slip * 1000.0).round() / 1000.0},\"ba_med_px\":${(med_ba * 1000.0).round() / 1000.0},\"elapsed_ms\":${ms.round()}}"
+        },
+        .Mcp => "{}",
+    }
+}
+
+priv const MCP_INSTRUCTIONS: str = "Pure-Blood 6-DoF planar AR overlay tracker, DJI camera telemetry decoder, and every-frame QC verifier. Emits canonical `track-scene/1` JSON plus Resolve Fusion `.setting` and OpenUSD `.usda` exports."
+
+@derive(std.Json)
+priv struct McpInit { @std.Json(rename: "protocolVersion") protocol_version: str = "" }
+
+@derive(std.Json)
+priv struct McpCall { name: str, @std.Json(raw) arguments: str = "{}" }
+
+@derive(std.Json)
+priv struct McpText { r#type: str = "text", text: str }
+
+priv fn serve_mcp() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let received = std.bytes.Bytes.new()
+    while true {
+        while std.bytes.find_byte_opt(received.view_of(), '\n') is .Some(end) {
+            let line = received.view_range(0, end).to_vec()
+            received.consume(end + 1)
+            let out = std.bytes.Bytes.new()
+            let inc = jsonrpc.parse_incoming_bytes(line) catch {
+                jsonrpc.Error { code, message, .. } => {
+                    jsonrpc.encode_error_into(.Null, jsonrpc.RpcError { code, message, data: .None }, mut out)
+                    out.push_byte('\n')
+                    std.sys.Stdio.write_out(out.view_of())?
+                    continue
+                },
+            }
+            if inc is .Single { item: .Request { request } } {
+                let res = try answer_mcp(request.method, request.params ?? "{}")
+                match res {
+                    .Ok(body) => {
+                        jsonrpc.encode_result_raw_into(request.id, body, mut out) catch {
+                            jsonrpc.Error { code, message, .. } => {
+                                jsonrpc.encode_error_into(request.id, jsonrpc.RpcError { code, message, data: .None }, mut out)
+                            },
+                        }
+                    },
+                    .Err(err) => jsonrpc.encode_error_into(request.id, err, mut out),
+                }
+                out.push_byte('\n')
+                std.sys.Stdio.write_out(out.view_of())?
+            }
+        }
+        if std.sys.Stdio.read_in(mut received)? == 0 { return }
+    }
+}
+
+priv fn answer_mcp(method: str, params: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { jsonrpc.RpcError } {
+    match method {
+        "initialize" => "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodshot-track\",\"version\":\"$VERSION\"},\"instructions\":${std.json.encode(MCP_INSTRUCTIONS)}}",
+        "ping" => "{}",
+        "tools/list" => "{\"tools\":${ToolList.tools_json<Tool>()}}",
+        "tools/call" => {
+            let call: McpCall = std.json.decode(params) catch {
+                _ => fail jsonrpc.RpcError { code: jsonrpc.ERR_INVALID_PARAMS, message: "invalid tool call JSON", data: .None },
+            }
+            let tool_res = try decode_mcp_tool(call.name, call.arguments)
+            let ran: std.Result<str, Problem> = match tool_res {
+                .Ok(t) => try t.run(),
+                .Err(p) => .Err(p),
+            }
+            match ran {
+                .Ok(txt) => "{\"content\":[${std.json.encode(McpText { text: txt })}],\"isError\":false}",
+                .Err(p) => "{\"content\":[${std.json.encode(McpText { text: p.explained() })}],\"isError\":true}",
+            }
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(method),
+    }
+}
+
+priv fn decode_mcp_tool(name: str, args: str) -> Tool fails { Problem } {
+    match name {
+        "telemetry" => .Telemetry(std.json.decode<TelemetryArgs>(args) catch { _ => fail problem("invalid telemetry arguments") }),
+        "track_plane" => .TrackPlane(std.json.decode<TrackPlaneArgs>(args) catch { _ => fail problem("invalid track_plane arguments") }),
+        "self_test" => .SelfTest(std.json.decode<SelfTestArgs>(args) catch { _ => fail problem("invalid self_test arguments") }),
+        _ => fail problem("unknown tool '$name'"),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let tool = cli.parse_versioned<Tool>("bloodshot-track", VERSION, args) catch {
+        usage => return cli.report(usage),
+    }
+    if tool is .Mcp {
+        serve_mcp() catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    match try tool.run() {
+        .Ok(out) => {
+            std.sys.Stdio.write_out("$out\n") catch { std.sys.IoError { .. } => return 1 }
+            0
+        },
+        .Err(p) => {
+            std.sys.Stdio.eprintln("bloodshot-track: ${p.explained()}")
+            if p.is_ours { 1 } else { 2 }
+        },
+    }
+}

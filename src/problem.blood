@@ -1,0 +1,16 @@
+/// Actionable error model distinguishing caller-fixable errors from internal faults.
+namespace bloodshot_track
+
+pub struct Problem {
+    pub message: str
+    pub is_ours: bool
+}
+
+pub fn problem(move message: str) -> Problem { Problem { message, is_ours: false } }
+
+pub fn fault(move message: str) -> Problem { Problem { message, is_ours: true } }
+
+pub fn Problem.explained(p: Problem) -> str {
+    if !p.is_ours { return p.message.clone() }
+    "${p.message} (internal fault in bloodshot-track)"
+}

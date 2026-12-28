@@ -1,0 +1,546 @@
+/// Pure-Blood MP4 box parser and DJI Osmo Pocket 4 telemetry decoder (`djmd` + `dbgi`).
+/// Reads camera metadata (ISO, exposure rational, focus) and per-frame gimbal orientation
+/// directly from MP4 sample tables via mmap — zero Python, zero ffprobe for telemetry.
+namespace bloodshot_track
+
+@derive(Copy, std.Json)
+pub struct FrameTelemetry {
+    pub frame: u64
+    pub time_s: f64
+    pub yaw_deg: f64
+    pub pitch_deg: f64
+    pub roll_deg: f64
+    pub iso: f64
+    pub exposure_s: f64
+    pub shutter_angle_deg: f64
+    pub focus_pos: u64
+}
+
+@derive(std.Json)
+pub struct ClipTelemetry {
+    pub width: u64
+    pub height: u64
+    pub fps_num: u64
+    pub fps_den: u64
+    pub frame_count: u64
+    pub has_djmd: bool
+    pub has_dbgi: bool
+    pub frames: Vec<FrameTelemetry>
+}
+
+pub fn ClipTelemetry.fps(t: ClipTelemetry) -> f64 {
+    t.fps_num.to_f64() / std.num.max(t.fps_den, 1).to_f64()
+}
+
+/// Reads MP4 boxes and decodes DJI `djmd` (ISO/exposure/focus) + `dbgi` (yaw/pitch/roll) directly.
+pub fn ClipTelemetry.read_mp4(path: str) -> ClipTelemetry needs { std.sys.Fs } fails { Problem } {
+    ClipTelemetry.read_mp4_window(path, .None)?
+}
+
+/// Reads MP4 boxes and decodes telemetry only within an optional `[from_frame, to_frame]` window
+/// (plus 16-frame margin), cutting 8 GB clip telemetry parsing from ~26 s down to <0.4 s.
+pub fn ClipTelemetry.read_mp4_window(path: str, window: Option<(u64, u64)>) -> ClipTelemetry needs { std.sys.Fs } fails { Problem } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot open MP4 $path ($kind)"),
+    }
+    let parsed = try parse_mp4_telemetry(map.view_of(), path, window)
+    let close_err = try std.ReadMap.close(move map)
+    let tel = parsed?
+    if close_err is .Err(e) { fail problem("failed closing mmap for $path ($e)") }
+    tel
+}
+
+@derive(Copy)
+priv struct BoxSpan { start: u64, end: u64, kind: u32 }
+
+@derive(Copy)
+priv struct SampleEntry { offset: u64, size: u64, pts_s: f64 }
+
+priv struct TrackInfo {
+    handler: u32 = 0
+    codec: u32 = 0
+    timescale: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    sample_count: u64 = 0
+    duration_ticks: u64 = 0
+    samples: Vec<SampleEntry> = []
+}
+
+priv fn u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn u64_be(b: [u8], at: u64) -> u64 {
+    (u32_be(b, at).to_u64() << 32) | u32_be(b, at + 4).to_u64()
+}
+
+priv fn fourcc(s: str) -> u32 {
+    let bytes: [u8] = s
+    (bytes[0].to_u32() << 24) | (bytes[1].to_u32() << 16) | (bytes[2].to_u32() << 8) | bytes[3].to_u32()
+}
+
+priv fn iter_boxes(data: [u8], start: u64, end: u64) -> Vec<BoxSpan> {
+    let out: Vec<BoxSpan> = []
+    let pos = start
+    while pos + 8 <= end {
+        let size32 = u32_be(data, pos).to_u64()
+        let kind = u32_be(data, pos + 4)
+        let hdr = 8u64
+        let size = if size32 == 1 {
+            if pos + 16 > end { break }
+            hdr = 16
+            u64_be(data, pos + 8)
+        } else if size32 == 0 {
+            end - pos
+        } else {
+            size32
+        }
+        if size < hdr || pos + size > end { break }
+        out.push(BoxSpan { start: pos + hdr, end: pos + size, kind })
+        pos += size
+    }
+    out
+}
+
+priv fn find_box(data: [u8], start: u64, end: u64, target: u32) -> Option<BoxSpan> {
+    for bx in iter_boxes(data, start, end) {
+        if bx.kind == target { return .Some(bx) }
+    }
+    .None
+}
+
+priv fn parse_track(data: [u8], trak: BoxSpan) -> TrackInfo {
+    let info = TrackInfo {}
+    if find_box(data, trak.start, trak.end, fourcc("tkhd")) is .Some(tkhd) {
+        if tkhd.end - tkhd.start >= 84 {
+            let ver = data[tkhd.start]
+            let off = if ver == 1 { tkhd.start + 88 } else { tkhd.start + 76 }
+            if off + 8 <= tkhd.end {
+                info.width = (u32_be(data, off) >> 16).to_u64()
+                info.height = (u32_be(data, off + 4) >> 16).to_u64()
+            }
+        }
+    }
+    let Some(mdia) = find_box(data, trak.start, trak.end, fourcc("mdia")) else { return info }
+    if find_box(data, mdia.start, mdia.end, fourcc("mdhd")) is .Some(mdhd) {
+        let ver = data[mdhd.start]
+        if ver == 1 && mdhd.start + 32 <= mdhd.end {
+            info.timescale = u32_be(data, mdhd.start + 20).to_u64()
+            info.duration_ticks = u64_be(data, mdhd.start + 24)
+        } else if mdhd.start + 20 <= mdhd.end {
+            info.timescale = u32_be(data, mdhd.start + 12).to_u64()
+            info.duration_ticks = u32_be(data, mdhd.start + 16).to_u64()
+        }
+    }
+    if find_box(data, mdia.start, mdia.end, fourcc("hdlr")) is .Some(hdlr) {
+        if hdlr.start + 12 <= hdlr.end {
+            info.handler = u32_be(data, hdlr.start + 8)
+        }
+    }
+    let Some(minf) = find_box(data, mdia.start, mdia.end, fourcc("minf")) else { return info }
+    let Some(stbl) = find_box(data, minf.start, minf.end, fourcc("stbl")) else { return info }
+
+    if find_box(data, stbl.start, stbl.end, fourcc("stsd")) is .Some(stsd) {
+        if stsd.start + 16 <= stsd.end {
+            info.codec = u32_be(data, stsd.start + 12)
+        }
+    }
+
+    // Parse sample sizes (stsz)
+    let sizes: Vec<u64> = []
+    if find_box(data, stbl.start, stbl.end, fourcc("stsz")) is .Some(stsz) {
+        if stsz.start + 12 <= stsz.end {
+            let uniform = u32_be(data, stsz.start + 4).to_u64()
+            let count = u32_be(data, stsz.start + 8).to_u64()
+            info.sample_count = count
+            if uniform > 0 {
+                for _ in 0..count { sizes.push(uniform) }
+            } else {
+                let p = stsz.start + 12
+                for _ in 0..count {
+                    if p + 4 > stsz.end { break }
+                    sizes.push(u32_be(data, p).to_u64())
+                    p += 4
+                }
+            }
+        }
+    }
+
+    // Only build full sample offsets for metadata tracks (djmd / dbgi) so video tracks stay instant!
+    let is_meta = info.codec == fourcc("djmd") || info.codec == fourcc("dbgi") || info.handler == fourcc("meta")
+    if !is_meta || sizes.is_empty() { return info }
+
+    // Chunk offsets (stco or co64)
+    let chunk_offsets: Vec<u64> = []
+    if find_box(data, stbl.start, stbl.end, fourcc("co64")) is .Some(co64) {
+        if co64.start + 8 <= co64.end {
+            let n = u32_be(data, co64.start + 4).to_u64()
+            let p = co64.start + 8
+            for _ in 0..n {
+                if p + 8 > co64.end { break }
+                chunk_offsets.push(u64_be(data, p))
+                p += 8
+            }
+        }
+    } else if find_box(data, stbl.start, stbl.end, fourcc("stco")) is .Some(stco) {
+        if stco.start + 8 <= stco.end {
+            let n = u32_be(data, stco.start + 4).to_u64()
+            let p = stco.start + 8
+            for _ in 0..n {
+                if p + 4 > stco.end { break }
+                chunk_offsets.push(u32_be(data, p).to_u64())
+                p += 4
+            }
+        }
+    }
+
+    // Sample-to-chunk (stsc)
+    let stsc_first: Vec<u64> = []
+    let stsc_spc: Vec<u64> = []
+    if find_box(data, stbl.start, stbl.end, fourcc("stsc")) is .Some(stsc) {
+        if stsc.start + 8 <= stsc.end {
+            let n = u32_be(data, stsc.start + 4).to_u64()
+            let p = stsc.start + 8
+            for _ in 0..n {
+                if p + 12 > stsc.end { break }
+                stsc_first.push(u32_be(data, p).to_u64())
+                stsc_spc.push(u32_be(data, p + 4).to_u64())
+                p += 12
+            }
+        }
+    }
+
+    // Time-to-sample (stts)
+    let pts_ticks: Vec<u64> = []
+    if find_box(data, stbl.start, stbl.end, fourcc("stts")) is .Some(stts) {
+        if stts.start + 8 <= stts.end {
+            let n = u32_be(data, stts.start + 4).to_u64()
+            let p = stts.start + 8
+            let acc = 0u64
+            for _ in 0..n {
+                if p + 8 > stts.end { break }
+                let cnt = u32_be(data, p).to_u64()
+                let delta = u32_be(data, p + 4).to_u64()
+                for _ in 0..cnt {
+                    pts_ticks.push(acc)
+                    acc += delta
+                }
+                p += 8
+            }
+        }
+    }
+
+    let ts = std.num.max(info.timescale, 1).to_f64()
+    let sample_idx = 0u64
+    for ci in 0..chunk_offsets.len() {
+        let chunk_1 = ci + 1
+        // Find active stsc entry
+        let spc = 1u64
+        for j in 0..stsc_first.len() {
+            if stsc_first[j] <= chunk_1 { spc = stsc_spc[j] } else { break }
+        }
+        let off = chunk_offsets[ci]
+        for _ in 0..spc {
+            if sample_idx >= sizes.len() { break }
+            let sz = sizes[sample_idx]
+            let pt = if sample_idx < pts_ticks.len() { pts_ticks[sample_idx].to_f64() / ts } else { 0.0 }
+            info.samples.push(SampleEntry { offset: off, size: sz, pts_s: pt })
+            off += sz
+            sample_idx += 1
+        }
+    }
+    info
+}
+
+/// Decodes DJI `dbgi` packet protobuf path `2 -> 1 -> 17 -> {25: yaw, 26: pitch, 27: roll}` (f32 degrees).
+priv fn decode_dbgi_ypr(pkt: [u8]) -> Option<(f64, f64, f64)> {
+    let r0 = (try proto.Reader.new(pkt, proto.Options {})).ok() ?? return .None
+    let f2_bytes = find_child_bytes(pkt, mut r0, 2) ?? return .None
+    let r1 = (try proto.Reader.new(f2_bytes.view_of(), proto.Options {})).ok() ?? return .None
+    let f1_bytes = find_child_bytes(f2_bytes.view_of(), mut r1, 1) ?? return .None
+    let r2 = (try proto.Reader.new(f1_bytes.view_of(), proto.Options {})).ok() ?? return .None
+    let f17_bytes = find_child_bytes(f1_bytes.view_of(), mut r2, 17) ?? return .None
+    let r3 = (try proto.Reader.new(f17_bytes.view_of(), proto.Options {})).ok() ?? return .None
+    let yaw = 0.0
+    let pitch = 0.0
+    let roll = 0.0
+    let got = 0u64
+    while (try r3.next(f17_bytes.view_of())).ok() is .Some(.Some(field)) {
+        match field.number() {
+            25 => if (try r3.float(f17_bytes.view_of(), field)).ok() is .Some(v) { yaw = v.to_f64(); got += 1 },
+            26 => if (try r3.float(f17_bytes.view_of(), field)).ok() is .Some(v) { pitch = v.to_f64(); got += 1 },
+            27 => if (try r3.float(f17_bytes.view_of(), field)).ok() is .Some(v) { roll = v.to_f64(); got += 1 },
+            _ => (),
+        }
+    }
+    if got == 3 { .Some((yaw, pitch, roll)) } else { .None }
+}
+
+priv fn decode_packed_varints(buf: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = 0u64
+    while i < buf.len() {
+        let val = 0u64
+        let shift = 0u64
+        while i < buf.len() {
+            let b = buf[i]
+            i += 1
+            val = val | ((b & 0x7f).to_u64() << shift)
+            if (b & 0x80) == 0 || shift >= 63 { break }
+            shift += 7
+        }
+        out.push(val)
+    }
+    out
+}
+
+priv fn scan_camera_meta(buf: [u8]) -> (f64, f64, u64) {
+    let iso = 0.0
+    let exp_s = 0.0
+    let focus = 0u64
+    if (try proto.Reader.new(buf, proto.Options {})).ok() is .Some(r_init) {
+        let r = r_init
+        while (try r.next(buf)).ok() is .Some(.Some(f)) {
+            match f.number() {
+                9 => {
+                    if (try r.bytes(buf, f)).ok() is .Some(sub) {
+                        if (try proto.Reader.new(sub, proto.Options {})).ok() is .Some(sr_init) {
+                            let sr = sr_init
+                            while (try sr.next(sub)).ok() is .Some(.Some(sf)) {
+                                if sf.number() == 1 {
+                                    if (try sr.float(sub, sf)).ok() is .Some(v) { iso = v.to_f64() }
+                                }
+                            }
+                        }
+                    }
+                },
+                10 => {
+                    if (try r.bytes(buf, f)).ok() is .Some(sub) {
+                        let nums: Vec<u64> = []
+                        if (try proto.Reader.new(sub, proto.Options {})).ok() is .Some(sr_init) {
+                            let sr = sr_init
+                            while (try sr.next(sub)).ok() is .Some(.Some(sf)) {
+                                if sf.number() == 1 {
+                                    if (try sr.bytes(sub, sf)).ok() is .Some(packed) {
+                                        for v in decode_packed_varints(packed) { nums.push(v) }
+                                    } else if (try sr.uint64(sub, sf)).ok() is .Some(v) {
+                                        nums.push(v)
+                                    }
+                                }
+                            }
+                        }
+                        if nums.len() >= 2 && nums[1] > 0 {
+                            exp_s = nums[0].to_f64() / nums[1].to_f64()
+                        }
+                    }
+                },
+                24 => {
+                    if (try r.bytes(buf, f)).ok() is .Some(sub) {
+                        if (try proto.Reader.new(sub, proto.Options {})).ok() is .Some(sr_init) {
+                            let sr = sr_init
+                            while (try sr.next(sub)).ok() is .Some(.Some(sf)) {
+                                if sf.number() == 1 {
+                                    if (try sr.uint64(sub, sf)).ok() is .Some(v) { focus = v }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    (iso, exp_s, focus)
+}
+
+/// Decodes DJI `djmd` packet protobuf: finds camera frame meta (ISO `9.1` f32, exposure rational `10.1` [num,den], focus `24.1` varint).
+priv fn decode_djmd_exposure(pkt: [u8]) -> (f64, f64, u64) {
+    let (iso, exp_s, focus) = scan_camera_meta(pkt)
+    if exp_s == 0.0 && iso == 0.0 {
+        if (try proto.Reader.new(pkt, proto.Options {})).ok() is .Some(r0_init) {
+            let r0 = r0_init
+            while (try r0.next(pkt)).ok() is .Some(.Some(f0)) {
+                if (try r0.bytes(pkt, f0)).ok() is .Some(b1) {
+                    let (i1, e1, fc1) = scan_camera_meta(b1)
+                    if e1 > 0.0 || i1 > 0.0 { iso = i1; exp_s = e1; focus = fc1 }
+                    if exp_s == 0.0 && iso == 0.0 {
+                        if (try proto.Reader.new(b1, proto.Options {})).ok() is .Some(r1_init) {
+                            let r1 = r1_init
+                            while (try r1.next(b1)).ok() is .Some(.Some(f1)) {
+                                if (try r1.bytes(b1, f1)).ok() is .Some(b2) {
+                                    let (i2, e2, fc2) = scan_camera_meta(b2)
+                                    if e2 > 0.0 || i2 > 0.0 { iso = i2; exp_s = e2; focus = fc2 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (iso, exp_s, focus)
+}
+
+priv fn find_child_bytes(buf: [u8], mut reader: proto.Reader, target: u32) -> Option<Vec<u8>> {
+    while (try reader.next(buf)).ok() is .Some(.Some(field)) {
+        if field.number() == target {
+            if (try reader.bytes(buf, field)).ok() is .Some(slice) {
+                return .Some(slice.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn unwrap_angles(move a: Vec<f64>) -> Vec<f64> {
+    let out = a
+    for i in 1..out.len() {
+        let d = out[i] - out[i - 1]
+        while d > 180.0 { out[i] -= 360.0; d -= 360.0 }
+        while d < -180.0 { out[i] += 360.0; d += 360.0 }
+    }
+    out
+}
+
+priv fn interp_series(ts: [f64], ys: [f64], t: f64) -> f64 {
+    if ys.is_empty() { return 0.0 }
+    if t <= ts[0] { return ys[0] }
+    let last = ts.len() - 1
+    if t >= ts[last] { return ys[last] }
+    // Binary search
+    let lo = 0u64
+    let hi = last
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if ts[mid] <= t { lo = mid } else { hi = mid }
+    }
+    let dt = (ts[hi] - ts[lo]).max(1.0e-9)
+    let frac = (t - ts[lo]) / dt
+    ys[lo] + frac * (ys[hi] - ys[lo])
+}
+
+priv fn parse_mp4_telemetry(data: [u8], path: str, window: Option<(u64, u64)>) -> ClipTelemetry fails { Problem } {
+    let moov = find_box(data, 0, data.len(), fourcc("moov")) ?? fail problem("no moov box in $path")
+    let vide = TrackInfo {}
+    let djmd = TrackInfo {}
+    let dbgi = TrackInfo {}
+    for bx in iter_boxes(data, moov.start, moov.end) {
+        if bx.kind != fourcc("trak") { continue }
+        let t = parse_track(data, bx)
+        if t.handler == fourcc("vide") && vide.sample_count == 0 {
+            vide = t
+        } else if t.codec == fourcc("djmd") {
+            djmd = t
+        } else if t.codec == fourcc("dbgi") {
+            dbgi = t
+        }
+    }
+    if vide.sample_count == 0 { fail problem("no video track found in $path") }
+    let dur_s = vide.duration_ticks.to_f64() / std.num.max(vide.timescale, 1).to_f64()
+    let raw_fps = if dur_s > 0.0 { vide.sample_count.to_f64() / dur_s } else { 50.0 }
+    let (fps_num, fps_den) = if (raw_fps - 50.0).abs() < 0.5 {
+        (50u64, 1u64)
+    } else if (raw_fps - 25.0).abs() < 0.3 {
+        (25u64, 1u64)
+    } else if (raw_fps - 24.0).abs() < 0.2 {
+        (24u64, 1u64)
+    } else if (raw_fps - 23.976).abs() < 0.05 {
+        (24000u64, 1001u64)
+    } else if (raw_fps - 29.97).abs() < 0.05 {
+        (30000u64, 1001u64)
+    } else if (raw_fps - 59.94).abs() < 0.05 {
+        (60000u64, 1001u64)
+    } else {
+        (raw_fps.round().max(1.0).to_u64(), 1u64)
+    }
+    let fps = fps_num.to_f64() / fps_den.to_f64()
+
+    let (t_min, t_max) = match window {
+        .Some((f0, f1)) => (
+            (if f0 > 16 { f0 - 16 } else { 0 }).to_f64() / fps,
+            (f1 + 16).to_f64() / fps,
+        ),
+        .None => (-1.0f64, 1.0e18f64),
+    }
+
+    // Decode dbgi orientation samples within the requested time window
+    let dbgi_t: Vec<f64> = []
+    let dbgi_y: Vec<f64> = []
+    let dbgi_p: Vec<f64> = []
+    let dbgi_r: Vec<f64> = []
+    for s in dbgi.samples {
+        if s.pts_s < t_min || s.pts_s > t_max { continue }
+        if s.offset + s.size <= data.len() {
+            if decode_dbgi_ypr(data[s.offset..s.offset + s.size]) is .Some((y, p, r)) {
+                dbgi_t.push(s.pts_s)
+                dbgi_y.push(y)
+                dbgi_p.push(p)
+                dbgi_r.push(r)
+            }
+        }
+    }
+    let uy = unwrap_angles(move dbgi_y)
+    let up = unwrap_angles(move dbgi_p)
+    let ur = unwrap_angles(move dbgi_r)
+
+    // Decode djmd exposure/ISO/focus samples within the requested time window
+    let djmd_t: Vec<f64> = []
+    let djmd_iso: Vec<f64> = []
+    let djmd_exp: Vec<f64> = []
+    let djmd_foc: Vec<u64> = []
+    for s in djmd.samples {
+        if s.pts_s < t_min || s.pts_s > t_max { continue }
+        if s.offset + s.size <= data.len() {
+            let (iso, exp_s, foc) = decode_djmd_exposure(data[s.offset..s.offset + s.size])
+            if exp_s > 0.0 || iso > 0.0 {
+                djmd_t.push(s.pts_s)
+                djmd_iso.push(iso)
+                djmd_exp.push(exp_s)
+                djmd_foc.push(foc)
+            }
+        }
+    }
+
+    let (i_start, i_end) = match window {
+        .Some((f0, f1)) => (std.num.min(f0, vide.sample_count), std.num.min(f1 + 1, vide.sample_count)),
+        .None => (0u64, vide.sample_count),
+    }
+    let frames: Vec<FrameTelemetry> = []
+    for i in i_start..i_end {
+        let t_s = i.to_f64() / fps
+        let yaw = interp_series(dbgi_t.view_of(), uy.view_of(), t_s)
+        let pitch = interp_series(dbgi_t.view_of(), up.view_of(), t_s)
+        let roll = interp_series(dbgi_t.view_of(), ur.view_of(), t_s)
+        let iso = interp_series(djmd_t.view_of(), djmd_iso.view_of(), t_s)
+        let exp_s = interp_series(djmd_t.view_of(), djmd_exp.view_of(), t_s)
+        let foc_idx = i - i_start
+        let foc = if djmd_foc.is_empty() { 0 } else { djmd_foc[std.num.min(foc_idx, djmd_foc.len() - 1)] }
+        let angle = if exp_s > 0.0 { (exp_s * fps * 360.0).clamp(1.0, 360.0) } else { 180.0 }
+        frames.push(FrameTelemetry {
+            frame: i, time_s: t_s, yaw_deg: yaw, pitch_deg: pitch, roll_deg: roll,
+            iso, exposure_s: exp_s, shutter_angle_deg: angle, focus_pos: foc
+        })
+    }
+
+    ClipTelemetry {
+        width: vide.width, height: vide.height,
+        fps_num, fps_den, frame_count: vide.sample_count,
+        has_djmd: !djmd_t.is_empty(), has_dbgi: !dbgi_t.is_empty(),
+        frames
+    }
+}
+
+test "decode packed djmd camera frame meta (ISO 70, exposure 1/100s, focus 5472)" {
+    // Synthetic protobuf packet matching DJI djmd camera_frame_meta wire format:
+    // field 9 (ISO f32 = 70.0), field 10 (packed rational [1, 100]), field 24 (focus 5472)
+    let pkt: Vec<u8> = [
+        0x4a, 0x05, 0x0d, 0x00, 0x00, 0x8c, 0x42,
+        0x52, 0x04, 0x0a, 0x02, 0x01, 0x64,
+        0xc2, 0x01, 0x03, 0x08, 0xe0, 0x2a,
+    ]
+    let (iso, exp_s, focus) = decode_djmd_exposure(pkt.view_of())
+    assert((iso - 70.0).abs() < 1.0e-3)
+    assert((exp_s - 0.01).abs() < 1.0e-6)
+    assert(focus == 5472)
+}

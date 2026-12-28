@@ -1,0 +1,231 @@
+/// Anti-aliased luma pyramids, fast separable Gaussian blur, and illumination-invariant 3-channel dense features.
+namespace bloodshot_track
+
+pub struct GrayImage {
+    pub w: u64
+    pub h: u64
+    pub data: Vec<u8>
+}
+
+pub struct GrayPyramid {
+    pub levels: Vec<GrayImage>
+    pub scales: Vec<f64>
+}
+
+/// Fast 2x2 area downsample (anti-aliased).
+pub fn downsample_2x(img: GrayImage) -> GrayImage {
+    let nw = std.num.max(img.w / 2, 1)
+    let nh = std.num.max(img.h / 2, 1)
+    let out: Vec<u8> = [0u8 for _ in 0..nw * nh]
+    let w = img.w
+    for y in 0..nh {
+        let sy = y * 2
+        let sy1 = std.num.min(sy + 1, img.h - 1)
+        let row0 = sy * w
+        let row1 = sy1 * w
+        let drow = y * nw
+        for x in 0..nw {
+            let sx = x * 2
+            let sx1 = std.num.min(sx + 1, w - 1)
+            let s = img.data[row0 + sx].to_u64()
+                + img.data[row0 + sx1].to_u64()
+                + img.data[row1 + sx].to_u64()
+                + img.data[row1 + sx1].to_u64()
+            out[drow + x] = ((s + 2) / 4).to_u8()
+        }
+    }
+    GrayImage { w: nw, h: nh, data: out }
+}
+
+/// Builds a 4-level anti-aliased pyramid: 1.0, 0.5, 0.25, 0.125.
+pub fn GrayPyramid.build(w: u64, h: u64, move data: Vec<u8>) -> GrayPyramid {
+    let l0 = GrayImage { w, h, data }
+    let l1 = downsample_2x(l0)
+    let l2 = downsample_2x(l1)
+    let l3 = downsample_2x(l2)
+    GrayPyramid { levels: [l0, l1, l2, l3], scales: [1.0, 0.5, 0.25, 0.125] }
+}
+
+/// Picks pyramid level index whose pixel pitch matches the warp's local Jacobian.
+pub fn GrayPyramid.pick_level(h_lvl_to_src: Mat3) -> u64 {
+    let p0 = h_lvl_to_src.project(Vec2 { x: 0.0, y: 0.0 })
+    let px = h_lvl_to_src.project(Vec2 { x: 1.0, y: 0.0 })
+    let py = h_lvl_to_src.project(Vec2 { x: 0.0, y: 1.0 })
+    let pitch = 0.5 * (px.minus(p0).length() + py.minus(p0).length())
+    if pitch >= 6.5 { 3 } else if pitch >= 3.2 { 2 } else if pitch >= 1.7 { 1 } else { 0 }
+}
+
+/// Bilinear sample at floating coordinate (x, y) in `img`. Returns (value, in_bounds).
+pub fn sample_bilinear(img: GrayImage, x: f64, y: f64) -> (f64, bool) {
+    let wf = (img.w - 1).to_f64()
+    let hf = (img.h - 1).to_f64()
+    if x < 0.0 || y < 0.0 || x >= wf || y >= hf {
+        return (0.0, false)
+    }
+    let ix = x.floor().to_u64()
+    let iy = y.floor().to_u64()
+    let fx = x - ix.to_f64()
+    let fy = y - iy.to_f64()
+    let w = img.w
+    let r0 = iy * w + ix
+    let r1 = r0 + w
+    let v00 = img.data[r0].to_f64()
+    let v10 = img.data[r0 + 1].to_f64()
+    let v01 = img.data[r1].to_f64()
+    let v11 = img.data[r1 + 1].to_f64()
+    let top = v00 + fx * (v10 - v00)
+    let bot = v01 + fx * (v11 - v01)
+    (top + fy * (bot - top), true)
+}
+
+priv fn cubic_weight(t: f64) -> f64 {
+    let a = -0.5
+    let at = t.abs()
+    if at <= 1.0 {
+        (a + 2.0) * at * at * at - (a + 3.0) * at * at + 1.0
+    } else if at < 2.0 {
+        a * at * at * at - 5.0 * a * at * at + 8.0 * a * at - 4.0 * a
+    } else {
+        0.0
+    }
+}
+
+/// Catmull-Rom bicubic sample for sub-0.1px polish iterations.
+pub fn sample_bicubic(img: GrayImage, x: f64, y: f64) -> (f64, bool) {
+    let wf = (img.w - 2).to_f64()
+    let hf = (img.h - 2).to_f64()
+    if x < 1.0 || y < 1.0 || x >= wf || y >= hf {
+        return sample_bilinear(img, x, y)
+    }
+    let ix = x.floor().to_i64()
+    let iy = y.floor().to_i64()
+    let fx = x - ix.to_f64()
+    let fy = y - iy.to_f64()
+    let wx = [cubic_weight(fx + 1.0), cubic_weight(fx), cubic_weight(fx - 1.0), cubic_weight(fx - 2.0)]
+    let wy = [cubic_weight(fy + 1.0), cubic_weight(fy), cubic_weight(fy - 1.0), cubic_weight(fy - 2.0)]
+    let sum = 0.0
+    let w = img.w
+    for j in 0..4u64 {
+        let row = (iy + j.to_i64() - 1).to_u64() * w
+        let rsum = 0.0
+        for i in 0..4u64 {
+            let col = (ix + i.to_i64() - 1).to_u64()
+            rsum += wx[i] * img.data[row + col].to_f64()
+        }
+        sum += wy[j] * rsum
+    }
+    (sum.clamp(0.0, 255.0), true)
+}
+
+/// Warps a patch of size `(tw, th)` from `pyr` using `h_lvl_to_4k` (maps template pixel `(x, y)` -> 4K pixel).
+/// Returns `(patch_f64, in_mask)` where `in_mask[k]` is true iff strictly inside source image with 2 px margin.
+pub fn warp_patch(pyr: GrayPyramid, h_lvl_to_4k: Mat3, tw: u64, th: u64, bicubic: bool) -> (Vec<f64>, Vec<bool>) {
+    let lvl = GrayPyramid.pick_level(h_lvl_to_4k)
+    let sc = pyr.scales[lvl]
+    let img = pyr.levels[lvl]
+    let hs = Mat3.diag(sc, sc, 1.0).mul(h_lvl_to_4k)
+    let patch: Vec<f64> = [0.0 for _ in 0..tw * th]
+    let mask: Vec<bool> = [false for _ in 0..tw * th]
+    let m0 = hs.m[0]; let m1 = hs.m[1]; let m2 = hs.m[2]
+    let m3 = hs.m[3]; let m4 = hs.m[4]; let m5 = hs.m[5]
+    let m6 = hs.m[6]; let m7 = hs.m[7]; let m8 = hs.m[8]
+    for y in 0..th {
+        let yf = y.to_f64()
+        let base_x = m1 * yf + m2
+        let base_y = m4 * yf + m5
+        let base_w = m7 * yf + m8
+        let row = y * tw
+        for x in 0..tw {
+            let xf = x.to_f64()
+            let wv = m6 * xf + base_w
+            if wv.abs() < 1.0e-12 { continue }
+            let inv_w = 1.0 / wv
+            let sx = (m0 * xf + base_x) * inv_w
+            let sy = (m3 * xf + base_y) * inv_w
+            let (val, ok) = if bicubic { sample_bicubic(img, sx, sy) } else { sample_bilinear(img, sx, sy) }
+            patch[row + x] = val
+            mask[row + x] = ok
+        }
+    }
+    (patch, mask)
+}
+
+/// Fast separable 1D box blur (radius `r`), run twice for smooth Gaussian-like local statistics.
+priv fn box_blur_1d_h(src: [f64], w: u64, h: u64, r: u64) -> Vec<f64> {
+    let out: Vec<f64> = [0.0 for _ in 0..w * h]
+    let inv = 1.0 / (2 * r + 1).to_f64()
+    for y in 0..h {
+        let row = y * w
+        let acc = src[row] * (r + 1).to_f64()
+        for k in 1..=r { acc += src[row + std.num.min(k, w - 1)] }
+        for x in 0..w {
+            out[row + x] = acc * inv
+            let add_x = std.num.min(x + r + 1, w - 1)
+            let sub_x = if x >= r { x - r } else { 0 }
+            acc += src[row + add_x] - src[row + sub_x]
+        }
+    }
+    out
+}
+
+priv fn box_blur_1d_v(src: [f64], w: u64, h: u64, r: u64) -> Vec<f64> {
+    let out: Vec<f64> = [0.0 for _ in 0..w * h]
+    let inv = 1.0 / (2 * r + 1).to_f64()
+    for x in 0..w {
+        let acc = src[x] * (r + 1).to_f64()
+        for k in 1..=r { acc += src[std.num.min(k, h - 1) * w + x] }
+        for y in 0..h {
+            out[y * w + x] = acc * inv
+            let add_y = std.num.min(y + r + 1, h - 1)
+            let sub_y = if y >= r { y - r } else { 0 }
+            acc += src[add_y * w + x] - src[sub_y * w + x]
+        }
+    }
+    out
+}
+
+pub fn fast_blur(src: [f64], w: u64, h: u64, r: u64) -> Vec<f64> {
+    let t1 = box_blur_1d_h(src, w, h, r)
+    let t2 = box_blur_1d_v(t1.view_of(), w, h, r)
+    let t3 = box_blur_1d_h(t2.view_of(), w, h, r)
+    box_blur_1d_v(t3.view_of(), w, h, r)
+}
+
+/// 3x3 Sobel X and Y scaled by `scale` (0.125 for true central derivative, 0.25 for feature channel).
+pub fn sobel_xy(src: [f64], w: u64, h: u64, scale: f64) -> (Vec<f64>, Vec<f64>) {
+    let gx: Vec<f64> = [0.0 for _ in 0..w * h]
+    let gy: Vec<f64> = [0.0 for _ in 0..w * h]
+    if w < 3 || h < 3 { return (gx, gy) }
+    for y in 1..(h - 1) {
+        let r0 = (y - 1) * w
+        let r1 = y * w
+        let r2 = (y + 1) * w
+        for x in 1..(w - 1) {
+            let dx = (src[r0 + x + 1] + 2.0 * src[r1 + x + 1] + src[r2 + x + 1])
+                - (src[r0 + x - 1] + 2.0 * src[r1 + x - 1] + src[r2 + x - 1])
+            let dy = (src[r2 + x - 1] + 2.0 * src[r2 + x] + src[r2 + x + 1])
+                - (src[r0 + x - 1] + 2.0 * src[r0 + x] + src[r0 + x + 1])
+            gx[r1 + x] = dx * scale
+            gy[r1 + x] = dy * scale
+        }
+    }
+    (gx, gy)
+}
+
+pub struct DenseFeatures {
+    pub c0: Vec<f64> // local zero-mean unit-variance luma (ZNCC)
+    pub c1: Vec<f64> // horizontal gradient of c0
+    pub c2: Vec<f64> // vertical gradient of c0
+}
+
+/// Illumination/glare/flicker-invariant 3-channel dense feature map.
+pub fn compute_features(patch: [f64], w: u64, h: u64) -> DenseFeatures {
+    let mu = fast_blur(patch, w, h, 5)
+    let n = w * h
+    let d: Vec<f64> = [patch[i] - mu[i] for i in 0..n]
+    let d2: Vec<f64> = [d[i] * d[i] for i in 0..n]
+    let var = fast_blur(d2.view_of(), w, h, 5)
+    let c0: Vec<f64> = [d[i] / (var[i].max(0.0).sqrt() + 6.0) for i in 0..n]
+    let (c1, c2) = sobel_xy(c0.view_of(), w, h, 0.25)
+    DenseFeatures { c0, c1, c2 }
+}

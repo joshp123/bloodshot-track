@@ -1,0 +1,330 @@
+/// Linear algebra, Lie groups SO(3) and SL(3), homographies, and damped Cholesky solvers.
+/// Camera convention: X right, Y down, Z forward (matches DJI Osmo / standard pinhole).
+namespace bloodshot_track
+
+pub const PI: f64 = 3.14159265358979323846
+
+pub fn radians(deg: f64) -> f64 { deg * PI / 180.0 }
+pub fn degrees(rad: f64) -> f64 { rad * 180.0 / PI }
+
+@derive(Copy)
+pub struct Vec2 { pub x: f64, pub y: f64 }
+
+@derive(Copy)
+pub struct Vec3 { pub x: f64, pub y: f64, pub z: f64 }
+
+/// 3x3 matrix stored row-major.
+@derive(Copy)
+pub struct Mat3 { pub m: [f64; 9] }
+
+/// Four corners in reading order: TL, TR, BR, BL.
+@derive(Copy)
+pub struct Quad { pub c: [Vec2; 4] }
+
+pub const V3_ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+pub fn Vec2.plus(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn Vec2.minus(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn Vec2.scaled(a: Vec2, k: f64) -> Vec2 { Vec2 { x: a.x * k, y: a.y * k } }
+pub fn Vec2.length(a: Vec2) -> f64 { (a.x * a.x + a.y * a.y).sqrt() }
+
+pub fn Vec3.plus(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Vec3.minus(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Vec3.scaled(a: Vec3, k: f64) -> Vec3 { Vec3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+pub fn Vec3.length(a: Vec3) -> f64 { a.dot(a).sqrt() }
+pub fn Vec3.normalized(a: Vec3) -> Vec3 { a.scaled(1.0 / a.length().max(1.0e-12)) }
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+pub fn Mat3.zero() -> Mat3 {
+    Mat3 { m: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+pub fn Mat3.diag(a: f64, b: f64, c: f64) -> Mat3 {
+    Mat3 { m: [a, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, c] }
+}
+
+pub fn Mat3.at(a: Mat3, r: u64, c: u64) -> f64 { a.m[r * 3 + c] }
+
+pub fn Mat3.plus(a: Mat3, b: Mat3) -> Mat3 {
+    let out = [0.0f64; 9]
+    for i in 0..9 { out[i] = a.m[i] + b.m[i] }
+    Mat3 { m: out }
+}
+
+pub fn Mat3.minus(a: Mat3, b: Mat3) -> Mat3 {
+    let out = [0.0f64; 9]
+    for i in 0..9 { out[i] = a.m[i] - b.m[i] }
+    Mat3 { m: out }
+}
+
+pub fn Mat3.scaled(a: Mat3, k: f64) -> Mat3 {
+    let out = [0.0f64; 9]
+    for i in 0..9 { out[i] = a.m[i] * k }
+    Mat3 { m: out }
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    let out = [0.0f64; 9]
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r * 3 + c] = a.m[r * 3] * b.m[c]
+                + a.m[r * 3 + 1] * b.m[3 + c]
+                + a.m[r * 3 + 2] * b.m[6 + c]
+        }
+    }
+    Mat3 { m: out }
+}
+
+pub fn Mat3.transpose(a: Mat3) -> Mat3 {
+    Mat3 { m: [a.m[0], a.m[3], a.m[6], a.m[1], a.m[4], a.m[7], a.m[2], a.m[5], a.m[8]] }
+}
+
+pub fn Mat3.apply(a: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.m[0] * v.x + a.m[1] * v.y + a.m[2] * v.z
+        y: a.m[3] * v.x + a.m[4] * v.y + a.m[5] * v.z
+        z: a.m[6] * v.x + a.m[7] * v.y + a.m[8] * v.z
+    }
+}
+
+pub fn Mat3.project(h: Mat3, p: Vec2) -> Vec2 {
+    let w = h.m[6] * p.x + h.m[7] * p.y + h.m[8]
+    let inv_w = if w.abs() < 1.0e-12 { 1.0e12 } else { 1.0 / w }
+    Vec2 {
+        x: (h.m[0] * p.x + h.m[1] * p.y + h.m[2]) * inv_w
+        y: (h.m[3] * p.x + h.m[4] * p.y + h.m[5]) * inv_w
+    }
+}
+
+pub fn Mat3.normalize_h(h: Mat3) -> Mat3 {
+    let s = h.m[8]
+    if s.abs() < 1.0e-12 { return h }
+    h.scaled(1.0 / s)
+}
+
+pub fn Mat3.inv(a: Mat3) -> Mat3 {
+    let c00 = a.m[4] * a.m[8] - a.m[5] * a.m[7]
+    let c01 = a.m[5] * a.m[6] - a.m[3] * a.m[8]
+    let c02 = a.m[3] * a.m[7] - a.m[4] * a.m[6]
+    let det = a.m[0] * c00 + a.m[1] * c01 + a.m[2] * c02
+    let inv_d = if det.abs() < 1.0e-15 { 1.0 } else { 1.0 / det }
+    let c10 = a.m[2] * a.m[7] - a.m[1] * a.m[8]
+    let c11 = a.m[0] * a.m[8] - a.m[2] * a.m[6]
+    let c12 = a.m[1] * a.m[6] - a.m[0] * a.m[7]
+    let c20 = a.m[1] * a.m[5] - a.m[2] * a.m[4]
+    let c21 = a.m[2] * a.m[3] - a.m[0] * a.m[5]
+    let c22 = a.m[0] * a.m[4] - a.m[1] * a.m[3]
+    Mat3 { m: [c00 * inv_d, c10 * inv_d, c20 * inv_d, c01 * inv_d, c11 * inv_d, c21 * inv_d, c02 * inv_d, c12 * inv_d, c22 * inv_d] }
+}
+
+pub fn Mat3.frob_norm(a: Mat3) -> f64 {
+    let s = 0.0
+    for i in 0..9 { s += a.m[i] * a.m[i] }
+    s.sqrt()
+}
+
+pub fn Quad.size(q: Quad) -> (f64, f64) {
+    let w = 0.5 * (q.c[1].minus(q.c[0]).length() + q.c[2].minus(q.c[3]).length())
+    let h = 0.5 * (q.c[3].minus(q.c[0]).length() + q.c[2].minus(q.c[1]).length())
+    (w, h)
+}
+
+pub fn Quad.project(h: Mat3, q: Quad) -> Quad {
+    Quad { c: [h.project(q.c[0]), h.project(q.c[1]), h.project(q.c[2]), h.project(q.c[3])] }
+}
+
+/// SO(3) Rodrigues exponential map from axis-angle vector `w`.
+pub fn spin(w: Vec3) -> Mat3 {
+    let a = w.length()
+    let x = Mat3 { m: [0.0, -w.z, w.y, w.z, 0.0, -w.x, -w.y, w.x, 0.0] }
+    if a < 1.0e-9 { return Mat3.identity().plus(x) }
+    let x2 = x.mul(x)
+    Mat3.identity().plus(x.scaled(a.sin() / a)).plus(x2.scaled((1.0 - a.cos()) / (a * a)))
+}
+
+/// SO(3) logarithm map returning axis-angle vector.
+pub fn log_so3(r: Mat3) -> Vec3 {
+    let tr = ((r.m[0] + r.m[4] + r.m[8] - 1.0) * 0.5).clamp(-1.0, 1.0)
+    let ang = tr.acos()
+    let v = Vec3 { x: r.m[7] - r.m[5], y: r.m[2] - r.m[6], z: r.m[3] - r.m[1] }
+    if ang < 1.0e-7 { return v.scaled(0.5) }
+    v.scaled(ang / (2.0 * ang.sin()))
+}
+
+/// Camera-to-world rotation from DJI Euler angles (yaw, pitch, roll in degrees): Ry(yaw) * Rx(pitch) * Rz(roll).
+pub fn ypr_to_mat3(yaw_deg: f64, pitch_deg: f64, roll_deg: f64) -> Mat3 {
+    let y = radians(yaw_deg)
+    let p = radians(pitch_deg)
+    let r = radians(roll_deg)
+    let cy = y.cos()
+    let sy = y.sin()
+    let cp = p.cos()
+    let sp = p.sin()
+    let cr = r.cos()
+    let sr = r.sin()
+    let ry = Mat3 { m: [cy, 0.0, sy, 0.0, 1.0, 0.0, -sy, 0.0, cy] }
+    let rx = Mat3 { m: [1.0, 0.0, 0.0, 0.0, cp, -sp, 0.0, sp, cp] }
+    let rz = Mat3 { m: [cr, -sr, 0.0, sr, cr, 0.0, 0.0, 0.0, 1.0] }
+    ry.mul(rx).mul(rz)
+}
+
+/// SL(3) Lie algebra exponential for 8-DoF homography increment `p`.
+/// Basis: [tx, ty, scale(1,1,-2), rot, aspect(1,-1,0), shear, persp_x, persp_y].
+pub fn exp_sl3(p: [f64; 8]) -> Mat3 {
+    let a = Mat3 {
+        m: [
+            p[2] + p[4],  p[5] - p[3],  p[0],
+            p[3] + p[5],  p[2] - p[4],  p[1],
+            p[6],         p[7],        -2.0 * p[2],
+        ]
+    }
+    let m = Mat3.identity()
+    let term = Mat3.identity()
+    for k in 1..=6u64 {
+        term = term.mul(a).scaled(1.0 / k.to_f64())
+        m = m.plus(term)
+    }
+    m.normalize_h()
+}
+
+/// Solves an N x N dense linear system `A x = b` via Gaussian elimination with partial pivoting.
+/// Returns `.None` if singular.
+pub fn solve_linear(n: u64, mut a: Vec<f64>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    for col in 0..n {
+        let pivot_row = col
+        let best = a[col * n + col].abs()
+        for r in (col + 1)..n {
+            let v = a[r * n + col].abs()
+            if v > best {
+                best = v
+                pivot_row = r
+            }
+        }
+        if best < 1.0e-14 { return .None }
+        if pivot_row != col {
+            for c in col..n {
+                let tmp = a[col * n + c]
+                a[col * n + c] = a[pivot_row * n + c]
+                a[pivot_row * n + c] = tmp
+            }
+            let tb = b[col]
+            b[col] = b[pivot_row]
+            b[pivot_row] = tb
+        }
+        let diag = a[col * n + col]
+        for r in (col + 1)..n {
+            let factor = a[r * n + col] / diag
+            if factor == 0.0 { continue }
+            a[r * n + col] = 0.0
+            for c in (col + 1)..n {
+                a[r * n + c] -= factor * a[col * n + c]
+            }
+            b[r] -= factor * b[col]
+        }
+    }
+    let x: Vec<f64> = [0.0 for _ in 0..n]
+    let i = n
+    while i > 0 {
+        i -= 1
+        let sum = b[i]
+        for c in (i + 1)..n { sum -= a[i * n + c] * x[c] }
+        x[i] = sum / a[i * n + i]
+    }
+    .Some(x)
+}
+
+/// Solves 8x8 symmetric positive-definite system `H x = b` via Cholesky `L L^T`.
+pub fn solve_spd_8(h: [f64; 64], b: [f64; 8]) -> Option<[f64; 8]> {
+    let l = [0.0f64; 64]
+    for i in 0..8u64 {
+        for j in 0..=i {
+            let sum = h[i * 8 + j]
+            for k in 0..j { sum -= l[i * 8 + k] * l[j * 8 + k] }
+            if i == j {
+                if sum <= 1.0e-15 { return .None }
+                l[i * 8 + j] = sum.sqrt()
+            } else {
+                l[i * 8 + j] = sum / l[j * 8 + j]
+            }
+        }
+    }
+    let y = [0.0f64; 8]
+    for i in 0..8u64 {
+        let sum = b[i]
+        for k in 0..i { sum -= l[i * 8 + k] * y[k] }
+        y[i] = sum / l[i * 8 + i]
+    }
+    let x = [0.0f64; 8]
+    let i = 8u64
+    while i > 0 {
+        i -= 1
+        let sum = y[i]
+        for k in (i + 1)..8u64 { sum -= l[k * 8 + i] * x[k] }
+        x[i] = sum / l[i * 8 + i]
+    }
+    .Some(x)
+}
+
+/// Exact 4-point perspective homography mapping `src` corners to `dst` corners.
+pub fn homography_4pt(src: Quad, dst: Quad) -> Option<Mat3> {
+    let a: Vec<f64> = [0.0 for _ in 0..64]
+    let b: Vec<f64> = [0.0 for _ in 0..8]
+    for k in 0..4u64 {
+        let sx = src.c[k].x
+        let sy = src.c[k].y
+        let dx = dst.c[k].x
+        let dy = dst.c[k].y
+        let r0 = k * 2
+        let r1 = k * 2 + 1
+        a[r0 * 8 + 0] = sx
+        a[r0 * 8 + 1] = sy
+        a[r0 * 8 + 2] = 1.0
+        a[r0 * 8 + 6] = -dx * sx
+        a[r0 * 8 + 7] = -dx * sy
+        b[r0] = dx
+        a[r1 * 8 + 3] = sx
+        a[r1 * 8 + 4] = sy
+        a[r1 * 8 + 5] = 1.0
+        a[r1 * 8 + 6] = -dy * sx
+        a[r1 * 8 + 7] = -dy * sy
+        b[r1] = dy
+    }
+    let x = solve_linear(8, mut a, mut b) ?? return .None
+    .Some(Mat3 { m: [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], 1.0] })
+}
+
+/// Solves a 3x3 normal equation `A x = b`.
+pub fn solve_3x3(a: Mat3, b: Vec3) -> Option<Vec3> {
+    let av: Vec<f64> = [a.m[0], a.m[1], a.m[2], a.m[3], a.m[4], a.m[5], a.m[6], a.m[7], a.m[8]]
+    let bv: Vec<f64> = [b.x, b.y, b.z]
+    let x = solve_linear(3, mut av, mut bv) ?? return .None
+    .Some(Vec3 { x: x[0], y: x[1], z: x[2] })
+}
+
+/// Computes median of a mutable f64 slice copy (simple selection/sort for small/medium vectors).
+pub fn median_f64(vals: [f64]) -> f64 {
+    if vals.is_empty() { return 0.0 }
+    let s = vals.to_vec()
+    s.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let n = s.len()
+    if n % 2 == 1 { s[n / 2] } else { 0.5 * (s[n / 2 - 1] + s[n / 2]) }
+}
+
+pub fn percentile_f64(vals: [f64], p: f64) -> f64 {
+    if vals.is_empty() { return 0.0 }
+    let s = vals.to_vec()
+    s.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let idx = ((p / 100.0) * (s.len() - 1).to_f64()).round().clamp(0.0, (s.len() - 1).to_f64()).to_u64()
+    s[idx]
+}
