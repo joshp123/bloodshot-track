@@ -154,6 +154,9 @@ pub struct OccludeArgs {
     /// Optional comma-separated inclusive source-frame spans with foreground crossings (`start:end,...`).
     /// Frames outside these spans emit zero-byte clear frames (W=1.0) with zero false-foreground eat-through.
     pub occlude_spans: Option<str> = .None
+    /// Optional foreground-object seed groups in source pixels at `--seed-frame` (`x1,y1,x2,y2[/nx1,ny1];...`).
+    /// Tracks each foreground object directly (carts, poles, hanging lanterns) and composes min-visibility.
+    pub fg_objects: Option<str> = .None
     /// Emit a geometry-only zero-byte clear `.bsoc` v2 cache (for verified crossing-free signs).
     pub clear: bool = false
     /// Optional context margin in pixels around the sign motion envelope (default 180).

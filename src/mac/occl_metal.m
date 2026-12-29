@@ -230,7 +230,7 @@ static void rasterize_quad_mask_1024(const float* q, int32_t roi_w, int32_t roi_
     }
 }
 
-static void resize_mask_1024_to_roi(MLMultiArray* hi_mask, uint8_t* dst, int32_t roi_w, int32_t roi_h) {
+static void resize_mask_1024_to_roi_opt(MLMultiArray* hi_mask, uint8_t* dst, int32_t roi_w, int32_t roi_h, bool invert) {
     uint8_t* tmp1024 = (uint8_t*)malloc(1024 * 1024);
     if (!tmp1024) return;
     if (hi_mask.dataType == MLMultiArrayDataTypeFloat16) {
@@ -240,7 +240,8 @@ static void resize_mask_1024_to_roi(MLMultiArray* hi_mask, uint8_t* dst, int32_t
             if (v > 12.0f) v = 12.0f;
             if (v < -12.0f) v = -12.0f;
             float prob = 1.0f / (1.0f + expf(-v));
-            tmp1024[i] = (uint8_t)(prob * 255.0f + 0.5f);
+            uint8_t u = (uint8_t)(prob * 255.0f + 0.5f);
+            tmp1024[i] = invert ? (uint8_t)(255 - u) : u;
         }
     } else {
         const float* p = (const float*)hi_mask.dataPointer;
@@ -249,13 +250,18 @@ static void resize_mask_1024_to_roi(MLMultiArray* hi_mask, uint8_t* dst, int32_t
             if (v > 12.0f) v = 12.0f;
             if (v < -12.0f) v = -12.0f;
             float prob = 1.0f / (1.0f + expf(-v));
-            tmp1024[i] = (uint8_t)(prob * 255.0f + 0.5f);
+            uint8_t u = (uint8_t)(prob * 255.0f + 0.5f);
+            tmp1024[i] = invert ? (uint8_t)(255 - u) : u;
         }
     }
     vImage_Buffer srcBuf = { tmp1024, 1024, 1024, 1024 };
     vImage_Buffer dstBuf = { dst, (vImagePixelCount)roi_h, (vImagePixelCount)roi_w, (size_t)roi_w };
     vImageScale_Planar8(&srcBuf, &dstBuf, NULL, kvImageNoFlags);
     free(tmp1024);
+}
+
+static void resize_mask_1024_to_roi(MLMultiArray* hi_mask, uint8_t* dst, int32_t roi_w, int32_t roi_h) {
+    resize_mask_1024_to_roi_opt(hi_mask, dst, roi_w, roi_h, false);
 }
 
 typedef struct {
@@ -323,7 +329,7 @@ static void record_sample_if_needed(
     }
 }
 
-int32_t bs_occl_stream_edgetam(
+static int32_t run_edgetam_streaming_core(
     const uint8_t* path_ptr, size_t path_len,
     double fps,
     uint64_t from_frame,
@@ -332,6 +338,7 @@ int32_t bs_occl_stream_edgetam(
     const uint8_t* models_dir_ptr, size_t models_dir_len,
     uint64_t seed_idx,
     const float* seed_quad, size_t seed_quad_len,
+    const float* fg_pts, const int32_t* fg_labels, size_t n_fg_pts,
     int32_t mask_w, int32_t mask_h,
     const uint64_t* sample_indices, size_t n_samples,
     uint8_t* out_lowres_masks, size_t out_lowres_len,
@@ -339,14 +346,16 @@ int32_t bs_occl_stream_edgetam(
     uint8_t* out_clean_masks, size_t out_clean_masks_len)
 {
     @autoreleasepool {
-        if (!path_ptr || !models_dir_ptr || !seed_quad || !out_lowres_masks || !out_clean_rgba || !out_clean_masks) return -1;
-        if (seed_quad_len < 8 || seed_idx >= n_frames || n_frames == 0 || mask_w <= 0 || mask_h <= 0) return -2;
+        bool fg_mode = (fg_pts != NULL && fg_labels != NULL && n_fg_pts > 0);
+        if (!path_ptr || !models_dir_ptr || !out_lowres_masks) return -1;
+        if (!fg_mode && (!seed_quad || seed_quad_len < 8 || !out_clean_rgba || !out_clean_masks)) return -1;
+        if (seed_idx >= n_frames || n_frames == 0 || mask_w <= 0 || mask_h <= 0) return -2;
         size_t f_rgba_bytes = (size_t)roi_w * (size_t)roi_h * 4;
         size_t f_mask_bytes = (size_t)roi_w * (size_t)roi_h;
         size_t lr_mask_bytes = (size_t)mask_w * (size_t)mask_h;
         if (out_lowres_len < lr_mask_bytes * (size_t)n_frames) return -3;
-        if (out_clean_rgba_len < f_rgba_bytes * (size_t)n_samples) return -4;
-        if (out_clean_masks_len < f_mask_bytes * (size_t)n_samples) return -5;
+        if (n_samples > 0 && out_clean_rgba_len < f_rgba_bytes * (size_t)n_samples) return -4;
+        if (n_samples > 0 && out_clean_masks_len < f_mask_bytes * (size_t)n_samples) return -5;
 
         NSString* dir = [[NSString alloc] initWithBytes:models_dir_ptr length:models_dir_len encoding:NSUTF8StringEncoding];
         int rc = ensure_etam_loaded(dir);
@@ -357,41 +366,61 @@ int32_t bs_occl_stream_edgetam(
         if (!chunk_buf) return -15;
 
         NSError* err = nil;
-        float cx = 0.25f * (seed_quad[0] + seed_quad[2] + seed_quad[4] + seed_quad[6]);
-        float cy = 0.25f * (seed_quad[1] + seed_quad[3] + seed_quad[5] + seed_quad[7]);
         float sx = 1024.0f / (float)roi_w;
         float sy = 1024.0f / (float)roi_h;
 
-        MLMultiArray* ptCoords = [[MLMultiArray alloc] initWithShape:@[@1, @9, @2] dataType:MLMultiArrayDataTypeFloat16 error:&err];
-        MLMultiArray* ptLabels = [[MLMultiArray alloc] initWithShape:@[@1, @9] dataType:MLMultiArrayDataTypeInt32 error:&err];
-        _Float16* pPtr = (_Float16*)ptCoords.dataPointer;
-        int32_t* lPtr = (int32_t*)ptLabels.dataPointer;
-
-        pPtr[0] = (_Float16)(cx * sx); pPtr[1] = (_Float16)(cy * sy); lPtr[0] = 1;
-        for (int k = 0; k < 4; k++) {
-            float px = cx + 0.55f * (seed_quad[k * 2 + 0] - cx);
-            float py = cy + 0.55f * (seed_quad[k * 2 + 1] - cy);
-            pPtr[(1 + k) * 2 + 0] = (_Float16)(px * sx);
-            pPtr[(1 + k) * 2 + 1] = (_Float16)(py * sy);
-            lPtr[1 + k] = 1;
-        }
-        for (int k = 0; k < 4; k++) {
-            int nk = (k + 1) & 3;
-            float mx = 0.5f * (seed_quad[k * 2 + 0] + seed_quad[nk * 2 + 0]);
-            float my = 0.5f * (seed_quad[k * 2 + 1] + seed_quad[nk * 2 + 1]);
-            float ox = mx + 0.25f * (mx - cx);
-            float oy = my + 0.25f * (my - cy);
-            if (ox < 2.0f) ox = 2.0f;
-            if (ox > (float)(roi_w - 3)) ox = (float)(roi_w - 3);
-            if (oy < 2.0f) oy = 2.0f;
-            if (oy > (float)(roi_h - 3)) oy = (float)(roi_h - 3);
-            pPtr[(5 + k) * 2 + 0] = (_Float16)(ox * sx);
-            pPtr[(5 + k) * 2 + 1] = (_Float16)(oy * sy);
-            lPtr[5 + k] = 0;
-        }
-
+        MLMultiArray* ptCoords = nil;
+        MLMultiArray* ptLabels = nil;
         MLMultiArray* maskIn = make_zero_fp16(@[@1, @1, @1024, @1024], &err);
-        rasterize_quad_mask_1024(seed_quad, roi_w, roi_h, (_Float16*)maskIn.dataPointer);
+
+        if (fg_mode) {
+            ptCoords = [[MLMultiArray alloc] initWithShape:@[@1, @(n_fg_pts), @2] dataType:MLMultiArrayDataTypeFloat16 error:&err];
+            ptLabels = [[MLMultiArray alloc] initWithShape:@[@1, @(n_fg_pts)] dataType:MLMultiArrayDataTypeInt32 error:&err];
+            _Float16* pPtr = (_Float16*)ptCoords.dataPointer;
+            int32_t* lPtr = (int32_t*)ptLabels.dataPointer;
+            for (size_t k = 0; k < n_fg_pts; k++) {
+                float px = fg_pts[k * 2 + 0];
+                float py = fg_pts[k * 2 + 1];
+                if (px < 1.0f) px = 1.0f;
+                if (px > (float)(roi_w - 2)) px = (float)(roi_w - 2);
+                if (py < 1.0f) py = 1.0f;
+                if (py > (float)(roi_h - 2)) py = (float)(roi_h - 2);
+                pPtr[k * 2 + 0] = (_Float16)(px * sx);
+                pPtr[k * 2 + 1] = (_Float16)(py * sy);
+                lPtr[k] = fg_labels[k];
+            }
+        } else {
+            float cx = 0.25f * (seed_quad[0] + seed_quad[2] + seed_quad[4] + seed_quad[6]);
+            float cy = 0.25f * (seed_quad[1] + seed_quad[3] + seed_quad[5] + seed_quad[7]);
+            ptCoords = [[MLMultiArray alloc] initWithShape:@[@1, @9, @2] dataType:MLMultiArrayDataTypeFloat16 error:&err];
+            ptLabels = [[MLMultiArray alloc] initWithShape:@[@1, @9] dataType:MLMultiArrayDataTypeInt32 error:&err];
+            _Float16* pPtr = (_Float16*)ptCoords.dataPointer;
+            int32_t* lPtr = (int32_t*)ptLabels.dataPointer;
+
+            pPtr[0] = (_Float16)(cx * sx); pPtr[1] = (_Float16)(cy * sy); lPtr[0] = 1;
+            for (int k = 0; k < 4; k++) {
+                float px = cx + 0.55f * (seed_quad[k * 2 + 0] - cx);
+                float py = cy + 0.55f * (seed_quad[k * 2 + 1] - cy);
+                pPtr[(1 + k) * 2 + 0] = (_Float16)(px * sx);
+                pPtr[(1 + k) * 2 + 1] = (_Float16)(py * sy);
+                lPtr[1 + k] = 1;
+            }
+            for (int k = 0; k < 4; k++) {
+                int nk = (k + 1) & 3;
+                float mx = 0.5f * (seed_quad[k * 2 + 0] + seed_quad[nk * 2 + 0]);
+                float my = 0.5f * (seed_quad[k * 2 + 1] + seed_quad[nk * 2 + 1]);
+                float ox = mx + 0.25f * (mx - cx);
+                float oy = my + 0.25f * (my - cy);
+                if (ox < 2.0f) ox = 2.0f;
+                if (ox > (float)(roi_w - 3)) ox = (float)(roi_w - 3);
+                if (oy < 2.0f) oy = 2.0f;
+                if (oy > (float)(roi_h - 3)) oy = (float)(roi_h - 3);
+                pPtr[(5 + k) * 2 + 0] = (_Float16)(ox * sx);
+                pPtr[(5 + k) * 2 + 1] = (_Float16)(oy * sy);
+                lPtr[5 + k] = 0;
+            }
+            rasterize_quad_mask_1024(seed_quad, roi_w, roi_h, (_Float16*)maskIn.dataPointer);
+        }
 
         if (bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + seed_idx, 1,
                                      roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes) != 0) {
@@ -418,9 +447,11 @@ int32_t bs_occl_stream_edgetam(
         if (!initOut || err) { free(chunk_buf); return -22; }
 
         MLMultiArray* seedMask = [initOut featureValueForName:@"high_res_mask"].multiArrayValue;
-        resize_mask_1024_to_roi(seedMask, out_lowres_masks + (size_t)seed_idx * lr_mask_bytes, mask_w, mask_h);
-        record_sample_if_needed(seed_idx, sample_indices, n_samples, chunk_buf, seedMask,
-                                roi_w, roi_h, out_clean_rgba, out_clean_masks);
+        resize_mask_1024_to_roi_opt(seedMask, out_lowres_masks + (size_t)seed_idx * lr_mask_bytes, mask_w, mask_h, fg_mode);
+        if (n_samples > 0) {
+            record_sample_if_needed(seed_idx, sample_indices, n_samples, chunk_buf, seedMask,
+                                    roi_w, roi_h, out_clean_rgba, out_clean_masks);
+        }
 
         MLMultiArray* seedBin = make_zero_fp16(@[@1, @1, @1024, @1024], &err);
         {
@@ -502,9 +533,11 @@ int32_t bs_occl_stream_edgetam(
                 if (!prop || lerr) return -31;
 
                 MLMultiArray* hiMask = [prop featureValueForName:@"high_res_mask"].multiArrayValue;
-                resize_mask_1024_to_roi(hiMask, out_lowres_masks + (size_t)cur * lr_mask_bytes, mask_w, mask_h);
-                record_sample_if_needed(cur, sample_indices, n_samples, rgba, hiMask,
-                                        roi_w, roi_h, out_clean_rgba, out_clean_masks);
+                resize_mask_1024_to_roi_opt(hiMask, out_lowres_masks + (size_t)cur * lr_mask_bytes, mask_w, mask_h, fg_mode);
+                if (n_samples > 0) {
+                    record_sample_if_needed(cur, sample_indices, n_samples, rgba, hiMask,
+                                            roi_w, roi_h, out_clean_rgba, out_clean_masks);
+                }
 
                 float obj_score = 1.0f;
                 ml_to_f32([prop featureValueForName:@"object_score"].multiArrayValue, &obj_score, 1);
@@ -564,6 +597,52 @@ int32_t bs_occl_stream_edgetam(
         free(ring);
         return 0;
     }
+}
+
+int32_t bs_occl_stream_edgetam(
+    const uint8_t* path_ptr, size_t path_len,
+    double fps,
+    uint64_t from_frame,
+    uint64_t n_frames,
+    int32_t roi_x, int32_t roi_y, int32_t roi_w, int32_t roi_h,
+    const uint8_t* models_dir_ptr, size_t models_dir_len,
+    uint64_t seed_idx,
+    const float* seed_quad, size_t seed_quad_len,
+    int32_t mask_w, int32_t mask_h,
+    const uint64_t* sample_indices, size_t n_samples,
+    uint8_t* out_lowres_masks, size_t out_lowres_len,
+    uint8_t* out_clean_rgba, size_t out_clean_rgba_len,
+    uint8_t* out_clean_masks, size_t out_clean_masks_len)
+{
+    return run_edgetam_streaming_core(
+        path_ptr, path_len, fps, from_frame, n_frames,
+        roi_x, roi_y, roi_w, roi_h, models_dir_ptr, models_dir_len,
+        seed_idx, seed_quad, seed_quad_len, NULL, NULL, 0,
+        mask_w, mask_h, sample_indices, n_samples,
+        out_lowres_masks, out_lowres_len, out_clean_rgba, out_clean_rgba_len,
+        out_clean_masks, out_clean_masks_len);
+}
+
+int32_t bs_occl_stream_edgetam_fg(
+    const uint8_t* path_ptr, size_t path_len,
+    double fps,
+    uint64_t from_frame,
+    uint64_t n_frames,
+    int32_t roi_x, int32_t roi_y, int32_t roi_w, int32_t roi_h,
+    const uint8_t* models_dir_ptr, size_t models_dir_len,
+    uint64_t seed_idx,
+    const float* fg_pts, size_t fg_pts_len,
+    const int32_t* fg_labels, size_t fg_labels_len,
+    int32_t mask_w, int32_t mask_h,
+    uint8_t* out_lowres_masks, size_t out_lowres_len)
+{
+    if (!fg_pts || !fg_labels || fg_labels_len == 0 || fg_pts_len < fg_labels_len * 2) return -1;
+    return run_edgetam_streaming_core(
+        path_ptr, path_len, fps, from_frame, n_frames,
+        roi_x, roi_y, roi_w, roi_h, models_dir_ptr, models_dir_len,
+        seed_idx, NULL, 0, fg_pts, fg_labels, fg_labels_len,
+        mask_w, mask_h, NULL, 0,
+        out_lowres_masks, out_lowres_len, NULL, 0, NULL, 0);
 }
 
 // ============================================================================
@@ -681,6 +760,7 @@ static const char* kOcclMetalSource =
 "    int radius;\n"
 "    int radiusBg;\n"
 "    int dir;\n"
+"    int fgMode;\n"
 "};\n"
 "\n"
 "inline float sample_mask_bilinear(const device uchar* maskU8, int mw, int mh, float fx, float fy) {\n"
@@ -726,12 +806,13 @@ static const char* kOcclMetalSource =
 "            kSum += kw;\n"
 "        }\n"
 "    }\n"
-"    float wBase = clamp((wSum / kSum - 0.10f) / 0.80f, 0.0f, 1.0f);\n"
+"    float wRaw = wSum / kSum;\n"
+"    float wBase = (u.fgMode != 0)\n"
+"        ? smoothstep(0.35f, 0.65f, wRaw)\n"
+"        : clamp((wRaw - 0.10f) / 0.80f, 0.0f, 1.0f);\n"
 "\n"
-"    // Fill tiny isolated interior EdgeTAM glitches symmetrically:\n"
-"    // (1) Dark hole (< 0.85) completely surrounded by visible sign (> 0.85) at r=48px -> 1.0\n"
-"    // (2) Bright specular island (> 0.20) completely surrounded by opaque fg (< 0.15) at r=20px -> 0.0\n"
-"    if (wBase < 0.85f) {\n"
+    // Fill tiny isolated interior EdgeTAM glitches symmetrically (surface-seeded mode only):
+"    if (u.fgMode == 0 && wBase < 0.85f) {\n"
 "        const int dirs[8][2] = {{48,0},{-48,0},{0,48},{0,-48},{34,34},{-34,34},{34,-34},{-34,-34}};\n"
 "        bool surrounded = true;\n"
 "        for (int di = 0; di < 8; di++) {\n"
@@ -743,7 +824,7 @@ static const char* kOcclMetalSource =
 "            }\n"
 "        }\n"
 "        if (surrounded) wBase = 1.0f;\n"
-"    } else if (wBase > 0.20f) {\n"
+"    } else if (u.fgMode == 0 && wBase > 0.20f) {\n"
 "        const int dirs[8][2] = {{20,0},{-20,0},{0,20},{0,-20},{14,14},{-14,14},{14,-14},{-14,-14}};\n"
 "        bool surroundedFg = true;\n"
 "        for (int di = 0; di < 8; di++) {\n"
@@ -783,13 +864,14 @@ static const char* kOcclMetalSource =
 "    // Static non-sign architecture guard (e.g. ceiling slats inside an expanded open-air sign quad):\n"
 "    // if EdgeTAM consistently excluded this canonical pixel across the clean reservoir (cleanVis < 0.5)\n"
 "    // AND the current frame matches the clean plate closely, it is static background, NOT a foreground crossing!\n"
-"    if (inQuad > 0.5f && cleanVis < 0.50f && wBase < 0.90f) {\n"
+"    if (u.fgMode == 0 && inQuad > 0.5f && cleanVis < 0.50f && wBase < 0.90f) {\n"
 "        float3 dStatic = P_lin - B_lin;\n"
 "        if (dot(dStatic, dStatic) < 0.008f) {\n"
 "            wBase = 1.0f;\n"
 "        }\n"
 "    }\n"
-"    if (inInner && wBase < 0.50f) {\n"
+"    bool countMask = (u.fgMode != 0) ? (inQuad > 0.5f) : inInner;\n"
+"    if (countMask && wBase < 0.50f) {\n"
 "        atomic_fetch_add_explicit(fgCounter, 1u, memory_order_relaxed);\n"
 "    }\n"
 "\n"
@@ -917,6 +999,11 @@ static const char* kOcclMetalSource =
 "    float3 F_far  = (n2.w > 1e-4f) ? (n2.xyz / max(n2.w, 1e-4f)) : P;\n"
 "    float wNear = clamp(n1.w / 0.08f, 0.0f, 1.0f);\n"
 "    float3 F_pure = mix(F_far, F_near, wNear);\n"
+"\n"
+"    if (u.fgMode != 0) {\n"
+"        outFlinW[idx] = float4(F_pure, wBase);\n"
+"        return;\n"
+"    }\n"
 "\n"
 "    // Asymmetric transition band (+22px into sign for fast motion blur, +8px into fg to protect scalp/head!)\n"
 "    float2 bd = bandDil[idx];\n"
@@ -1107,6 +1194,7 @@ typedef struct {
     int32_t radius;
     int32_t radiusBg;
     int32_t dir;
+    int32_t fgMode;
 } TileUniform;
 
 static id<MTLDevice> g_dev = nil;
@@ -1179,6 +1267,7 @@ static void invert_3x3(const float* m, float* inv) {
 @property (nonatomic, assign) int32_t roiX, roiY, roiW, roiH;
 @property (nonatomic, assign) int32_t maskW, maskH;
 @property (nonatomic, assign) int32_t canW, canH;
+@property (nonatomic, assign) int32_t fgMode;
 @property (nonatomic, strong) id<MTLBuffer> bufFrame;
 @property (nonatomic, strong) id<MTLBuffer> bufMask;
 @property (nonatomic, strong) id<MTLBuffer> bufBcan;
@@ -1209,16 +1298,18 @@ uint64_t bs_occl_refine_stream_open(
     const uint8_t* clean_rgba, size_t clean_rgba_len,
     const uint8_t* clean_masks, size_t clean_masks_len,
     const float* clean_h_inv, size_t clean_h_inv_len,
-    uint64_t n_clean)
+    uint64_t n_clean,
+    int32_t fg_mode)
 {
     @autoreleasepool {
         if (ensure_metal_init() != 0) return 0;
-        if (!path_ptr || path_len == 0 || n_frames == 0 || n_clean == 0 || n_clean > 24) return 0;
+        if (!path_ptr || path_len == 0 || n_frames == 0 || n_clean > 24) return 0;
+        if (fg_mode == 0 && n_clean == 0) return 0;
         size_t f_rgba_bytes = (size_t)roi_w * (size_t)roi_h * 4;
         size_t f_mask_bytes = (size_t)roi_w * (size_t)roi_h;
-        if (clean_rgba_len < f_rgba_bytes * (size_t)n_clean ||
+        if (n_clean > 0 && (clean_rgba_len < f_rgba_bytes * (size_t)n_clean ||
             clean_masks_len < f_mask_bytes * (size_t)n_clean ||
-            clean_h_inv_len < (size_t)n_clean * 9) return 0;
+            clean_h_inv_len < (size_t)n_clean * 9)) return 0;
 
         NSString* path = [[NSString alloc] initWithBytes:path_ptr length:path_len encoding:NSUTF8StringEncoding];
         AVURLAsset* asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
@@ -1248,7 +1339,7 @@ uint64_t bs_occl_refine_stream_open(
         const int32_t canW = 1024, canH = 512;
         id<MTLBuffer> bufBcan = [g_dev newBufferWithLength:(size_t)canW * (size_t)canH * sizeof(float) * 4
                                                    options:MTLResourceStorageModeShared];
-        {
+        if (n_clean > 0 && fg_mode == 0) {
             id<MTLBuffer> bResFrames = [g_dev newBufferWithBytes:clean_rgba length:f_rgba_bytes * (size_t)n_clean options:MTLResourceStorageModeShared];
             id<MTLBuffer> bResMasks  = [g_dev newBufferWithBytes:clean_masks length:f_mask_bytes * (size_t)n_clean options:MTLResourceStorageModeShared];
             SampleXform samples[24];
@@ -1287,6 +1378,7 @@ uint64_t bs_occl_refine_stream_open(
         ctx.roiX = roi_x; ctx.roiY = roi_y; ctx.roiW = roi_w; ctx.roiH = roi_h;
         ctx.maskW = mask_w; ctx.maskH = mask_h;
         ctx.canW = canW; ctx.canH = canH;
+        ctx.fgMode = fg_mode;
         ctx.bufBcan = bufBcan;
         ctx.bufFrame = [g_dev newBufferWithLength:f_rgba_bytes options:MTLResourceStorageModeShared];
         ctx.bufMask  = [g_dev newBufferWithLength:(size_t)mask_w * (size_t)mask_h options:MTLResourceStorageModeShared];
@@ -1369,7 +1461,7 @@ int32_t bs_occl_refine_stream_frame(
             ctx.roiW, ctx.roiH, ctx.maskW, ctx.maskH,
             tx0, ty0, tw, th, ctx.canW, ctx.canH,
             hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7], hi[8],
-            12.0f, 22, 8, 0
+            12.0f, 22, 8, 0, ctx.fgMode
         };
         MTLSize tg = MTLSizeMake(16, 16, 1);
         MTLSize grid = MTLSizeMake(((NSUInteger)tw + 15) / 16, ((NSUInteger)th + 15) / 16, 1);

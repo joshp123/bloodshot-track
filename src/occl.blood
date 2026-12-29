@@ -24,6 +24,20 @@ extern service OcclHost {
         mut out_clean_masks: [u8],
     ) -> i32 = "bs_occl_stream_edgetam"
 
+    fn stream_edgetam_fg(
+        path: [u8],
+        fps: f64,
+        from_frame: u64,
+        n_frames: u64,
+        roi_x: i32, roi_y: i32, roi_w: i32, roi_h: i32,
+        models_dir: [u8],
+        seed_idx: u64,
+        fg_pts: [f32],
+        fg_labels: [i32],
+        mask_w: i32, mask_h: i32,
+        mut out_lowres_masks: [u8],
+    ) -> i32 = "bs_occl_stream_edgetam_fg"
+
     fn refine_stream_open(
         path: [u8],
         fps: f64,
@@ -36,6 +50,7 @@ extern service OcclHost {
         clean_masks: [u8],
         clean_h_inv: [f32],
         n_clean: u64,
+        fg_mode: i32,
     ) -> u64 = "bs_occl_refine_stream_open"
 
     fn refine_stream_frame(
@@ -386,26 +401,58 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         (sq.c[3].x - rx0.to_f64()).to_f32(), (sq.c[3].y - ry0.to_f64()).to_f32(),
     ]
     let mask_frame_bytes = mask_w.to_u64() * mask_h.to_u64()
-    let lowres_masks: Vec<u8> = Vec.filled<u8>(sub_n * mask_frame_bytes, 0u8)
-    let clean_rgba: Vec<u8> = Vec.filled<u8>(n_clean * roi_w.to_u64() * roi_h.to_u64() * 4, 0u8)
-    let clean_masks: Vec<u8> = Vec.filled<u8>(n_clean * roi_w.to_u64() * roi_h.to_u64(), 0u8)
+    let lowres_masks: Vec<u8> = Vec.filled<u8>(sub_n * mask_frame_bytes, 255u8)
+    let clean_rgba: Vec<u8> = []
+    let clean_masks: Vec<u8> = []
+    let fg_mode = 0i32
 
-    let rc_etam = OcclHost.stream_edgetam(
-        std.bytes.of_str(a.input), fps, sub_from, sub_n,
-        rx0, ry0, roi_w, roi_h,
-        std.bytes.of_str(a.models_dir),
-        sub_seed_i, seed_quad_roi.view_of(),
-        mask_w, mask_h,
-        sub_sample_indices.view_of(),
-        mut lowres_masks, mut clean_rgba, mut clean_masks,
-    )
-    if rc_etam != 0i32 { fail problem("streaming EdgeTAM failed (code $rc_etam) — check --models-dir") }
+    if a.fg_objects is .Some(fg_spec) && !fg_spec.trim().is_empty() {
+        fg_mode = 1i32
+        let group_masks: Vec<u8> = Vec.filled<u8>(sub_n * mask_frame_bytes, 255u8)
+        let groups = parse_fg_object_groups(fg_spec, quads.view_of(), from_f, seed_i, rx0, ry0)?
+        for g in groups {
+            let g_seed_i = if g.seed_frame is .Some(sf) {
+                if sf < sub_from || sf >= sub_from + sub_n {
+                    fail problem("--fg-objects seed frame @$sf outside active window [$sub_from..${sub_from + sub_n - 1}]")
+                }
+                sf - sub_from
+            } else {
+                sub_seed_i
+            }
+            let rc_fg = OcclHost.stream_edgetam_fg(
+                std.bytes.of_str(a.input), fps, sub_from, sub_n,
+                rx0, ry0, roi_w, roi_h,
+                std.bytes.of_str(a.models_dir),
+                g_seed_i, g.pts.view_of(), g.labels.view_of(),
+                mask_w, mask_h,
+                mut group_masks,
+            )
+            if rc_fg != 0i32 { fail problem("foreground-seeded EdgeTAM failed (code $rc_fg) — check --models-dir") }
+            for k in 0..lowres_masks.len() {
+                if group_masks[k] < lowres_masks[k] { lowres_masks[k] = group_masks[k] }
+            }
+        }
+    } else {
+        clean_rgba = Vec.filled<u8>(n_clean * roi_w.to_u64() * roi_h.to_u64() * 4, 0u8)
+        clean_masks = Vec.filled<u8>(n_clean * roi_w.to_u64() * roi_h.to_u64(), 0u8)
+        let rc_etam = OcclHost.stream_edgetam(
+            std.bytes.of_str(a.input), fps, sub_from, sub_n,
+            rx0, ry0, roi_w, roi_h,
+            std.bytes.of_str(a.models_dir),
+            sub_seed_i, seed_quad_roi.view_of(),
+            mask_w, mask_h,
+            sub_sample_indices.view_of(),
+            mut lowres_masks, mut clean_rgba, mut clean_masks,
+        )
+        if rc_etam != 0i32 { fail problem("streaming EdgeTAM failed (code $rc_etam) — check --models-dir") }
+    }
     let etam_ms = (std.perf.now_ns() - t_etam0).to_f64() / 1.0e6
 
-    // Pass 2: Build B_can once from <=24 reservoir frames, then stream-refine ONLY [sub_start..sub_end]!
+    // Pass 2: Build B_can once from <=24 reservoir frames (surface mode), then stream-refine ONLY [sub_start..sub_end]!
     let t_met0 = std.perf.now_ns()
     let clean_h_inv: Vec<f32> = []
-    for s in 0..n_clean {
+    let n_clean_active = if fg_mode == 0i32 { n_clean } else { 0u64 }
+    for s in 0..n_clean_active {
         let hr = h_inv_roi[sub_start + sub_sample_indices[s]]
         for k in 0..9u64 { clean_h_inv.push(hr[k]) }
     }
@@ -413,7 +460,7 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         std.bytes.of_str(a.input), fps, sub_from, sub_n,
         rx0, ry0, roi_w, roi_h,
         mask_w, mask_h, max_tile_px,
-        clean_rgba.view_of(), clean_masks.view_of(), clean_h_inv.view_of(), n_clean,
+        clean_rgba.view_of(), clean_masks.view_of(), clean_h_inv.view_of(), n_clean_active, fg_mode,
     )
     if ctx == 0u64 { fail problem("Metal streaming refiner init failed") }
 
@@ -526,4 +573,113 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         compression_ratio: (ratio * 100.0).round() / 100.0
         output: a.output.clone()
     }
+}
+
+struct FgObjectGroup {
+    seed_frame: Option<u64>
+    pts: Vec<f32>
+    labels: Vec<i32>
+}
+
+priv fn parse_xy_pairs(s: str) -> Vec<Vec2> fails { Problem } {
+    let vals: Vec<f64> = []
+    for tok in s.trim().split(",") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let v = (try std.num.parse_f64(t)).ok() ?? fail problem("invalid coordinate '$t' in --fg-objects")
+        vals.push(v)
+    }
+    if vals.len() < 2 || vals.len() % 2 != 0 {
+        fail problem("expected pairs of x,y coordinates in --fg-objects, got ${vals.len()} numbers")
+    }
+    let out: Vec<Vec2> = []
+    for i in 0..(vals.len() / 2) {
+        out.push(Vec2 { x: vals[i * 2], y: vals[i * 2 + 1] })
+    }
+    out
+}
+
+priv fn parse_fg_object_groups(
+    spec: str,
+    quads: [Quad],
+    from_f: u64,
+    default_seed_i: u64,
+    rx0: i32,
+    ry0: i32,
+) -> Vec<FgObjectGroup> fails { Problem } {
+    let out: Vec<FgObjectGroup> = []
+    for raw_grp in spec.split(";") {
+        let grp = raw_grp.trim()
+        if grp.is_empty() { continue }
+        let seed_frame: Option<u64> = .None
+        let q_idx = default_seed_i
+        if grp.starts_with("@") {
+            let colon_parts = grp.split(":")
+            if colon_parts.len() != 2 { fail problem("invalid @frame: prefix in --fg-objects group '$grp'") }
+            let f_str = colon_parts[0][1..colon_parts[0].len()].trim()
+            let sf = (try std.num.parse_u64(f_str)).ok() ?? fail problem("invalid frame '@$f_str' in --fg-objects")
+            if sf < from_f || sf - from_f >= quads.len() {
+                fail problem("seed frame @$sf outside tracked interval [$from_f..${from_f + quads.len() - 1}]")
+            }
+            seed_frame = .Some(sf)
+            q_idx = sf - from_f
+            grp = colon_parts[1].trim()
+        }
+        let sq = quads[q_idx]
+        let cx = 0.25 * (sq.c[0].x + sq.c[1].x + sq.c[2].x + sq.c[3].x)
+        let cy = 0.25 * (sq.c[0].y + sq.c[1].y + sq.c[2].y + sq.c[3].y)
+        let cand_bg: Vec<Vec2> = [
+            Vec2 { x: cx, y: cy },
+            Vec2 { x: cx + 0.55 * (sq.c[0].x - cx), y: cy + 0.55 * (sq.c[0].y - cy) },
+            Vec2 { x: cx + 0.55 * (sq.c[1].x - cx), y: cy + 0.55 * (sq.c[1].y - cy) },
+            Vec2 { x: cx + 0.55 * (sq.c[2].x - cx), y: cy + 0.55 * (sq.c[2].y - cy) },
+            Vec2 { x: cx + 0.55 * (sq.c[3].x - cx), y: cy + 0.55 * (sq.c[3].y - cy) },
+        ]
+        let halves = grp.split("/")
+        if halves.len() > 2 { fail problem("invalid --fg-objects group '$grp' (at most one '/' for negative points)") }
+        let pos = parse_xy_pairs(halves[0])?
+        let pts: Vec<f32> = []
+        let labels: Vec<i32> = []
+        for p in pos {
+            pts.push((p.x - rx0.to_f64()).to_f32())
+            pts.push((p.y - ry0.to_f64()).to_f32())
+            labels.push(1i32)
+        }
+        if halves.len() == 2 && !halves[1].trim().is_empty() {
+            let neg = parse_xy_pairs(halves[1])?
+            for n in neg {
+                pts.push((n.x - rx0.to_f64()).to_f32())
+                pts.push((n.y - ry0.to_f64()).to_f32())
+                labels.push(0i32)
+            }
+        } else {
+            // Auto-place negative points on sign interior candidates >= 90px from all positive foreground points
+            for c in cand_bg {
+                let min_d2 = 1.0e18
+                for p in pos {
+                    let dx = c.x - p.x
+                    let dy = c.y - p.y
+                    let d2 = dx * dx + dy * dy
+                    if d2 < min_d2 { min_d2 = d2 }
+                }
+                if min_d2 >= 8100.0 {
+                    pts.push((c.x - rx0.to_f64()).to_f32())
+                    pts.push((c.y - ry0.to_f64()).to_f32())
+                    labels.push(0i32)
+                }
+            }
+        }
+        out.push(FgObjectGroup { seed_frame, pts: move pts, labels: move labels })
+    }
+    if out.is_empty() { fail problem("--fg-objects contained no valid groups") }
+    out
+}
+
+test "parse_fg_object_groups handles explicit and auto negatives" {
+    let q = Quad { c: [Vec2 { x: 1000.0, y: 800.0 }, Vec2 { x: 2500.0, y: 800.0 }, Vec2 { x: 2500.0, y: 1200.0 }, Vec2 { x: 1000.0, y: 1200.0 }] }
+    let qs: Vec<Quad> = [q]
+    let gs = (try parse_fg_object_groups("1200,1150,1800,1160;1600,810/1600,980,2100,980", qs.view_of(), 100u64, 0u64, 800i32, 700i32)).ok() ?? []
+    assert(gs.len() == 2)
+    assert(gs[0].labels.len() > 2 && gs[0].labels[0] == 1i32 && gs[0].labels[1] == 1i32)
+    assert(gs[1].labels.len() == 3 && gs[1].labels[0] == 1i32 && gs[1].labels[1] == 0i32 && gs[1].labels[2] == 0i32)
 }
