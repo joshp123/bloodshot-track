@@ -101,6 +101,29 @@ priv fn parse_quads_csv_window(
     out
 }
 
+priv fn parse_occlude_spans(raw: str, from_f: u64, n_frames: u64) -> Vec<bool> fails { Problem } {
+    let active = Vec.filled<bool>(n_frames, false)
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return active }
+    for tok in trimmed.split(",") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let parts = t.split(":")
+        if parts.len() != 2 {
+            fail problem("bad --occlude-spans entry '$t' (expected start:end)")
+        }
+        let s0 = (try std.num.parse_u64(parts[0].trim())).ok() ?? fail problem("bad span start in '$t'")
+        let s1 = (try std.num.parse_u64(parts[1].trim())).ok() ?? fail problem("bad span end in '$t'")
+        if s1 < s0 { fail problem("span end < start in '$t'") }
+        for f in s0..(s1 + 1) {
+            if f >= from_f && f < from_f + n_frames {
+                active[f - from_f] = true
+            }
+        }
+    }
+    active
+}
+
 /// Runs bounded-memory streaming Apple Silicon occlusion prep and writes a `.bsoc` v2 cache.
 pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost } fails { Problem } {
     let t_total0 = std.perf.now_ns()
@@ -256,7 +279,104 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         if plen > max_planar_len { max_planar_len = plen }
     }
 
-    // Pass 1: Bounded-RAM streaming VideoToolbox decode + CoreML EdgeTAM ANE
+    let active_mask: Vec<bool> = if a.clear {
+        Vec.filled<bool>(n_frames, false)
+    } else if a.occlude_spans is .Some(spans_str) {
+        parse_occlude_spans(spans_str, from_f, n_frames)?
+    } else {
+        Vec.filled<bool>(n_frames, true)
+    }
+    let any_active = for i in 0..n_frames {
+        if active_mask[i] { break true }
+    } else {
+        false
+    }
+
+    // Fast path: verified crossing-free sign -> pure geometry `.bsoc` v2 with zero-byte clear frames!
+    if !any_active {
+        let comp_frames: Vec<BsocCompressedFrame> = []
+        for i in 0..n_frames {
+            let tx0 = tile_boxes[i * 4 + 0]
+            let ty0 = tile_boxes[i * 4 + 1]
+            let tw  = tile_boxes[i * 4 + 2]
+            let th  = tile_boxes[i * 4 + 3]
+            comp_frames.push(BsocCompressedFrame {
+                valid: tw > 0i32 && th > 0i32
+                h_inv: h_inv_uhd[i]
+                rx: rx0 + tx0
+                ry: ry0 + ty0
+                rw: tw
+                rh: th
+                comp_payload: []
+            })
+        }
+        let rep_w = 0u32
+        let rep_h = 0u32
+        let rep_rgba: Vec<u8> = []
+        if a.repair_png is .Some(rp) {
+            let rb = std.sys.Fs.read(rp) catch {
+                std.sys.IoError { kind, .. } => fail problem("cannot read repair_png $rp ($kind)"),
+            }
+            let img = image.decode(rb.view_of(), image.Caps {}) catch {
+                _ => fail problem("cannot decode repair_png $rp"),
+            }
+            rep_w = img.w; rep_h = img.h; rep_rgba = move img.pixels
+        }
+        let t_lz0 = std.perf.now_ns()
+        let encoded = encode_bsoc_v2_compressed(
+            tel.width.to_u32(), tel.height.to_u32(), from_f.to_i32(),
+            rep_w, rep_h, rep_rgba.view_of(), comp_frames.view_of(),
+        )?
+        let _ = verify_bsoc_v2(encoded.view_of())?
+        let bsoc_bytes = encoded.len()
+        std.sys.Fs.write(a.output, encoded) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot write ${a.output} ($kind)"),
+        }
+        let lz_ms = (std.perf.now_ns() - t_lz0).to_f64() / 1.0e6
+        let total_ms = (std.perf.now_ns() - t_total0).to_f64() / 1.0e6
+        return OccludeReport {
+            frames: n_frames
+            occluded_frames: 0u64
+            clear_frames: n_frames
+            roi: [rx0, ry0, roi_w, roi_h]
+            seed_frame: from_f + seed_i
+            decode_ms: 0.0
+            edgetam_ms: 0.0
+            metal_refine_ms: 0.0
+            lz4_write_ms: (lz_ms * 10.0).round() / 10.0
+            total_ms: (total_ms * 10.0).round() / 10.0
+            bsoc_bytes
+            raw_planar_bytes: 0u64
+            compression_ratio: 1.0
+            output: a.output.clone()
+        }
+    }
+
+    // Compute tight active processing window covering all crossing spans + seed frame
+    // so frames outside declared crossings NEVER decode video, run EdgeTAM, or allocate low-res masks!
+    let sub_start = seed_i
+    let sub_end = seed_i
+    for i in 0..n_frames {
+        if active_mask[i] {
+            let lo = if i >= 4 { i - 4 } else { 0u64 }
+            let hi = std.num.min(n_frames - 1, i + 4)
+            if lo < sub_start { sub_start = lo }
+            if hi > sub_end { sub_end = hi }
+        }
+    }
+    let sub_n = sub_end - sub_start + 1
+    let sub_from = from_f + sub_start
+    let sub_seed_i = seed_i - sub_start
+
+    // Pick <= 24 evenly spaced reservoir frames inside [sub_start..sub_end] (preferring clear frames!)
+    let n_clean = std.num.min(sub_n, 24u64)
+    let sub_sample_indices: Vec<u64> = []
+    for s in 0..n_clean {
+        let fi = if n_clean <= 1 { 0u64 } else { s * (sub_n - 1) / (n_clean - 1) }
+        sub_sample_indices.push(fi)
+    }
+
+    // Pass 1: Bounded-RAM streaming VideoToolbox decode + CoreML EdgeTAM ANE ONLY on [sub_start..sub_end]
     let t_etam0 = std.perf.now_ns()
     let sq = quads[seed_i]
     let seed_quad_roi: Vec<f32> = [
@@ -266,31 +386,31 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         (sq.c[3].x - rx0.to_f64()).to_f32(), (sq.c[3].y - ry0.to_f64()).to_f32(),
     ]
     let mask_frame_bytes = mask_w.to_u64() * mask_h.to_u64()
-    let lowres_masks: Vec<u8> = Vec.filled<u8>(n_frames * mask_frame_bytes, 0u8)
+    let lowres_masks: Vec<u8> = Vec.filled<u8>(sub_n * mask_frame_bytes, 0u8)
     let clean_rgba: Vec<u8> = Vec.filled<u8>(n_clean * roi_w.to_u64() * roi_h.to_u64() * 4, 0u8)
     let clean_masks: Vec<u8> = Vec.filled<u8>(n_clean * roi_w.to_u64() * roi_h.to_u64(), 0u8)
 
     let rc_etam = OcclHost.stream_edgetam(
-        std.bytes.of_str(a.input), fps, from_f, n_frames,
+        std.bytes.of_str(a.input), fps, sub_from, sub_n,
         rx0, ry0, roi_w, roi_h,
         std.bytes.of_str(a.models_dir),
-        seed_i, seed_quad_roi.view_of(),
+        sub_seed_i, seed_quad_roi.view_of(),
         mask_w, mask_h,
-        sample_indices.view_of(),
+        sub_sample_indices.view_of(),
         mut lowres_masks, mut clean_rgba, mut clean_masks,
     )
     if rc_etam != 0i32 { fail problem("streaming EdgeTAM failed (code $rc_etam) — check --models-dir") }
     let etam_ms = (std.perf.now_ns() - t_etam0).to_f64() / 1.0e6
 
-    // Pass 2: Build B_can once from <=24 reservoir frames, then stream-refine & immediately LZ4-compress!
+    // Pass 2: Build B_can once from <=24 reservoir frames, then stream-refine ONLY [sub_start..sub_end]!
     let t_met0 = std.perf.now_ns()
     let clean_h_inv: Vec<f32> = []
     for s in 0..n_clean {
-        let hr = h_inv_roi[sample_indices[s]]
+        let hr = h_inv_roi[sub_start + sub_sample_indices[s]]
         for k in 0..9u64 { clean_h_inv.push(hr[k]) }
     }
     let ctx = OcclHost.refine_stream_open(
-        std.bytes.of_str(a.input), fps, from_f, n_frames,
+        std.bytes.of_str(a.input), fps, sub_from, sub_n,
         rx0, ry0, roi_w, roi_h,
         mask_w, mask_h, max_tile_px,
         clean_rgba.view_of(), clean_masks.view_of(), clean_h_inv.view_of(), n_clean,
@@ -313,32 +433,37 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         let ty0 = tile_boxes[i * 4 + 1]
         let tw  = tile_boxes[i * 4 + 2]
         let th  = tile_boxes[i * 4 + 3]
-        let m_off = i * mask_frame_bytes
-        let hr = h_inv_roi[i]
-        let hr_vec: Vec<f32> = [hr[0], hr[1], hr[2], hr[3], hr[4], hr[5], hr[6], hr[7], hr[8]]
-        let rc = OcclHost.refine_stream_frame(
-            ctx,
-            lowres_masks[m_off..(m_off + mask_frame_bytes)],
-            hr_vec.view_of(),
-            tx0, ty0, tw, th,
-            mut tile_scratch,
-        )
-        if rc < 0i32 {
-            stream_err = .Some("Metal streaming refine failed on frame $i (code $rc)")
-            break
-        }
-        let payload: Vec<u8> = if rc > 0i32 && tw > 0i32 && th > 0i32 {
-            let plen = bsoc_planar_len(tw.to_u64(), th.to_u64())
-            occl_cnt += 1
-            raw_planar_bytes += plen
-            let comp: Vec<u8> = Vec.with_capacity_u8(lz4.compress_bound(plen))
-            let _ = lz4.compress_block_into(tile_scratch[0..plen], mut sc, mut comp) catch {
-                e => {
-                    stream_err = .Some("lz4 compress failed on frame $i: $e")
-                    break
-                }
+        let payload: Vec<u8> = if i >= sub_start && i <= sub_end {
+            let si = i - sub_start
+            let m_off = si * mask_frame_bytes
+            let hr = h_inv_roi[i]
+            let hr_vec: Vec<f32> = [hr[0], hr[1], hr[2], hr[3], hr[4], hr[5], hr[6], hr[7], hr[8]]
+            let rc = OcclHost.refine_stream_frame(
+                ctx,
+                lowres_masks[m_off..(m_off + mask_frame_bytes)],
+                hr_vec.view_of(),
+                tx0, ty0, tw, th,
+                mut tile_scratch,
+            )
+            if rc < 0i32 {
+                stream_err = .Some("Metal streaming refine failed on frame $i (code $rc)")
+                break
             }
-            move comp
+            if active_mask[i] && rc > 0i32 && tw > 0i32 && th > 0i32 {
+                let plen = bsoc_planar_len(tw.to_u64(), th.to_u64())
+                occl_cnt += 1
+                raw_planar_bytes += plen
+                let comp: Vec<u8> = Vec.with_capacity_u8(lz4.compress_bound(plen))
+                let _ = lz4.compress_block_into(tile_scratch[0..plen], mut sc, mut comp) catch {
+                    e => {
+                        stream_err = .Some("lz4 compress failed on frame $i: $e")
+                        break
+                    }
+                }
+                move comp
+            } else {
+                []
+            }
         } else {
             []
         }

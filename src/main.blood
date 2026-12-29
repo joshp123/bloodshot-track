@@ -151,6 +151,11 @@ pub struct OccludeArgs {
     pub models_dir: str
     /// Optional explicit seed source frame index inside the window (default: anchor `ref_frame` or last frame).
     pub seed_frame: Option<u64> = .None
+    /// Optional comma-separated inclusive source-frame spans with foreground crossings (`start:end,...`).
+    /// Frames outside these spans emit zero-byte clear frames (W=1.0) with zero false-foreground eat-through.
+    pub occlude_spans: Option<str> = .None
+    /// Emit a geometry-only zero-byte clear `.bsoc` v2 cache (for verified crossing-free signs).
+    pub clear: bool = false
     /// Optional context margin in pixels around the sign motion envelope (default 180).
     pub context_pad: u64 = 180
     /// Optional clean repair RGBA PNG to embed inside the `.bsoc` v2 file.
