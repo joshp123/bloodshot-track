@@ -41,18 +41,6 @@ pub struct BsocFrameMeta {
     pub comp_bytes: u32
 }
 
-pub struct BsocFrameInput {
-    pub valid: bool
-    pub h_inv: [f32; 9]
-    pub rx: i32
-    pub ry: i32
-    pub rw: i32
-    pub rh: i32
-    /// Empty for clear/invalid frames (0 bytes stored!).
-    /// Otherwise planar: `rw * rh` bytes of W followed by `((rw+1)/2)*((rh+1)/2)*3` bytes of half-res F_local RGB8.
-    pub planar_tile: Vec<u8>
-}
-
 pub fn bsoc_planar_len(rw: u64, rh: u64) -> u64 {
     let hw = (rw + 1) / 2
     let hh = (rh + 1) / 2
@@ -87,15 +75,26 @@ priv fn read_f32_le(b: [u8], off: u64) -> f32 {
     f32.from_bits(std.bytes.load_u32_le(b, off))
 }
 
-/// Encodes a complete `.bsoc` v2 file with SIMD LZ4 block compression and zero-byte clear frames.
-pub fn encode_bsoc_v2(
+/// Encodes a `.bsoc` v2 file from already LZ4-compressed per-frame payloads (O(1) peak tile RAM!).
+/// Clear/invalid frames have an empty `comp_payload` (0 bytes stored).
+pub struct BsocCompressedFrame {
+    pub valid: bool
+    pub h_inv: [f32; 9]
+    pub rx: i32
+    pub ry: i32
+    pub rw: i32
+    pub rh: i32
+    pub comp_payload: Vec<u8>
+}
+
+pub fn encode_bsoc_v2_compressed(
     src_w: u32,
     src_h: u32,
     frame_start: i32,
     repair_w: u32,
     repair_h: u32,
     repair_rgba: [u8],
-    frames: [BsocFrameInput],
+    frames: [BsocCompressedFrame],
 ) -> Vec<u8> fails { Problem } {
     let n_frames = frames.len()
     let rep_bytes = repair_rgba.len()
@@ -107,35 +106,22 @@ pub fn encode_bsoc_v2(
     let table_offset: u64 = repair_offset + rep_bytes
     let mut_cursor: u64 = table_offset + n_frames * 64
 
-    let sc = lz4.CompressScratch.new()
-    let payloads: Vec<Vec<u8>> = []
     let offsets: Vec<u64> = []
     let comp_lens: Vec<u32> = []
-
     for i in 0..n_frames {
         let f = frames[i]
-        if f.valid && !f.planar_tile.is_empty() {
-            let expected = bsoc_planar_len(f.rw.to_u64(), f.rh.to_u64())
-            if f.planar_tile.len() != expected {
-                fail problem("frame $i planar_tile len ${f.planar_tile.len()} != expected $expected")
-            }
-            let comp: Vec<u8> = Vec.with_capacity_u8(lz4.compress_bound(expected))
-            let wrote = lz4.compress_block_into(f.planar_tile.view_of(), mut sc, mut comp) catch {
-                e => fail problem("lz4 compress failed on frame $i: $e")
-            }
+        if f.valid && !f.comp_payload.is_empty() {
             offsets.push(mut_cursor)
-            comp_lens.push(wrote.to_u32())
-            mut_cursor += wrote
-            payloads.push(move comp)
+            let n = f.comp_payload.len()
+            comp_lens.push(n.to_u32())
+            mut_cursor += n
         } else {
             offsets.push(0u64)
             comp_lens.push(0u32)
-            payloads.push([])
         }
     }
 
     let out = std.bytes.Bytes.with_capacity(mut_cursor)
-    // 64-byte header
     out.push_str("BSOC")
     out.push_u32_le(BSOC_VERSION)
     out.push_u32_le(src_w)
@@ -149,12 +135,8 @@ pub fn encode_bsoc_v2(
     out.push_u32_le(BSOC_FLAG_LZ4 | BSOC_FLAG_PLANAR_HALF_FG)
     for _ in 0..12 { out.push_byte(0u8) }
 
-    // Repair RGBA8
     if rep_bytes > 0 { out.push_bytes(repair_rgba) }
 
-    // Frame table (64 bytes per entry: 4 + 36 + 16 + 8 = 64 -> wait: 4+36+16+8=64? Need comp_bytes too!
-    // Use 72 bytes per entry? No! Pack rx/ry/rw/rh as u16 (each fits 0..65535 for up to 64K video!):
-    //   valid(4) + h_inv[9](36) + rx(2)+ry(2)+rw(2)+rh(2) (8) + data_offset(8) + comp_bytes(4) + pad(4) = 64 bytes EXACT!)
     for i in 0..n_frames {
         let f = frames[i]
         out.push_u32_le(if f.valid { 1u32 } else { 0u32 })
@@ -168,10 +150,9 @@ pub fn encode_bsoc_v2(
         out.push_u32_le(0u32)
     }
 
-    // Compressed tile payloads
     for i in 0..n_frames {
-        if !payloads[i].is_empty() {
-            out.push_bytes(payloads[i].view_of())
+        if !frames[i].comp_payload.is_empty() {
+            out.push_bytes(frames[i].comp_payload.view_of())
         }
     }
     std.bytes.Bytes.into_vec(move out)
@@ -280,12 +261,17 @@ test "bsoc v2 roundtrip compresses occluded tiles and stores clear frames in zer
         ]
     }
     let h_inv = quad_to_h_inv_f32(q) ?? [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-    let frames = [
-        BsocFrameInput { valid: true, h_inv, rx: 100i32, ry: 100i32, rw: 128i32, rh: 64i32, planar_tile: [] },
-        BsocFrameInput { valid: true, h_inv, rx: 100i32, ry: 100i32, rw: 128i32, rh: 64i32, planar_tile: tile.clone() },
-    ]
     let res = try {
-        let encoded = encode_bsoc_v2(3840u32, 2160u32, 12329i32, 0u32, 0u32, b"", frames)?
+        let sc = lz4.CompressScratch.new()
+        let comp: Vec<u8> = Vec.with_capacity_u8(lz4.compress_bound(plen))
+        let _ = lz4.compress_block_into(tile.view_of(), mut sc, mut comp) catch {
+            e => fail problem("lz4 compress failed: $e")
+        }
+        let frames = [
+            BsocCompressedFrame { valid: true, h_inv, rx: 100i32, ry: 100i32, rw: 128i32, rh: 64i32, comp_payload: [] },
+            BsocCompressedFrame { valid: true, h_inv, rx: 100i32, ry: 100i32, rw: 128i32, rh: 64i32, comp_payload: move comp },
+        ]
+        let encoded = encode_bsoc_v2_compressed(3840u32, 2160u32, 12329i32, 0u32, 0u32, b"", frames)?
         let hdr = parse_bsoc_header(encoded.view_of())?
         assert(hdr.version == 2u32)
         assert(hdr.num_frames == 2u32)

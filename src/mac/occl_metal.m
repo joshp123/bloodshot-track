@@ -306,29 +306,57 @@ static void place_mem_slot(
     }
 }
 
-int32_t bs_occl_run_edgetam(
-    const uint8_t* models_dir_ptr, size_t models_dir_len,
-    const uint8_t* frames_rgba, size_t frames_rgba_len,
-    uint64_t n_frames,
+static void record_sample_if_needed(
+    uint64_t cur,
+    const uint64_t* sample_indices, uint64_t n_samples,
+    const uint8_t* frame_rgba, MLMultiArray* hi_mask,
     int32_t roi_w, int32_t roi_h,
+    uint8_t* out_clean_rgba, uint8_t* out_clean_masks)
+{
+    size_t f_rgba_bytes = (size_t)roi_w * (size_t)roi_h * 4;
+    size_t f_mask_bytes = (size_t)roi_w * (size_t)roi_h;
+    for (uint64_t s = 0; s < n_samples; s++) {
+        if (sample_indices[s] == cur) {
+            memcpy(out_clean_rgba + (size_t)s * f_rgba_bytes, frame_rgba, f_rgba_bytes);
+            resize_mask_1024_to_roi(hi_mask, out_clean_masks + (size_t)s * f_mask_bytes, roi_w, roi_h);
+        }
+    }
+}
+
+int32_t bs_occl_stream_edgetam(
+    const uint8_t* path_ptr, size_t path_len,
+    double fps,
+    uint64_t from_frame,
+    uint64_t n_frames,
+    int32_t roi_x, int32_t roi_y, int32_t roi_w, int32_t roi_h,
+    const uint8_t* models_dir_ptr, size_t models_dir_len,
     uint64_t seed_idx,
     const float* seed_quad, size_t seed_quad_len,
-    uint8_t* out_masks, size_t out_masks_len)
+    int32_t mask_w, int32_t mask_h,
+    const uint64_t* sample_indices, size_t n_samples,
+    uint8_t* out_lowres_masks, size_t out_lowres_len,
+    uint8_t* out_clean_rgba, size_t out_clean_rgba_len,
+    uint8_t* out_clean_masks, size_t out_clean_masks_len)
 {
     @autoreleasepool {
-        if (!models_dir_ptr || !frames_rgba || !seed_quad || !out_masks) return -1;
-        if (seed_quad_len < 8 || seed_idx >= n_frames || n_frames == 0) return -2;
+        if (!path_ptr || !models_dir_ptr || !seed_quad || !out_lowres_masks || !out_clean_rgba || !out_clean_masks) return -1;
+        if (seed_quad_len < 8 || seed_idx >= n_frames || n_frames == 0 || mask_w <= 0 || mask_h <= 0) return -2;
         size_t f_rgba_bytes = (size_t)roi_w * (size_t)roi_h * 4;
         size_t f_mask_bytes = (size_t)roi_w * (size_t)roi_h;
-        if (frames_rgba_len < f_rgba_bytes * (size_t)n_frames) return -3;
-        if (out_masks_len < f_mask_bytes * (size_t)n_frames) return -4;
+        size_t lr_mask_bytes = (size_t)mask_w * (size_t)mask_h;
+        if (out_lowres_len < lr_mask_bytes * (size_t)n_frames) return -3;
+        if (out_clean_rgba_len < f_rgba_bytes * (size_t)n_samples) return -4;
+        if (out_clean_masks_len < f_mask_bytes * (size_t)n_samples) return -5;
 
         NSString* dir = [[NSString alloc] initWithBytes:models_dir_ptr length:models_dir_len encoding:NSUTF8StringEncoding];
         int rc = ensure_etam_loaded(dir);
         if (rc != 0) return rc;
 
+        const uint64_t CHUNK = 24;
+        uint8_t* chunk_buf = (uint8_t*)malloc(f_rgba_bytes * (size_t)CHUNK);
+        if (!chunk_buf) return -15;
+
         NSError* err = nil;
-        // Build 9 surface-seeded points (center + 4 inner corners positive; 4 outer edge midpoints negative)
         float cx = 0.25f * (seed_quad[0] + seed_quad[2] + seed_quad[4] + seed_quad[6]);
         float cy = 0.25f * (seed_quad[1] + seed_quad[3] + seed_quad[5] + seed_quad[7]);
         float sx = 1024.0f / (float)roi_w;
@@ -365,14 +393,18 @@ int32_t bs_occl_run_edgetam(
         MLMultiArray* maskIn = make_zero_fp16(@[@1, @1, @1024, @1024], &err);
         rasterize_quad_mask_1024(seed_quad, roi_w, roi_h, (_Float16*)maskIn.dataPointer);
 
-        // Seed frame inference
-        CVPixelBufferRef pbSeed = make_bgra1024_from_rgba(frames_rgba + seed_idx * f_rgba_bytes, roi_w, roi_h);
-        if (!pbSeed) return -20;
+        if (bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + seed_idx, 1,
+                                     roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes) != 0) {
+            free(chunk_buf);
+            return -19;
+        }
+        CVPixelBufferRef pbSeed = make_bgra1024_from_rgba(chunk_buf, roi_w, roi_h);
+        if (!pbSeed) { free(chunk_buf); return -20; }
         id<MLFeatureProvider> encSeed = [g_etam.encoder predictionFromFeatures:
             [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"image": [MLFeatureValue featureValueWithPixelBuffer:pbSeed]} error:&err]
             error:&err];
         CVPixelBufferRelease(pbSeed);
-        if (!encSeed || err) return -21;
+        if (!encSeed || err) { free(chunk_buf); return -21; }
 
         id<MLFeatureProvider> initOut = [g_etam.initializer predictionFromFeatures:
             [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
@@ -383,10 +415,12 @@ int32_t bs_occl_run_edgetam(
                 @"point_labels": [MLFeatureValue featureValueWithMultiArray:ptLabels],
                 @"mask_input": [MLFeatureValue featureValueWithMultiArray:maskIn],
             } error:&err] error:&err];
-        if (!initOut || err) return -22;
+        if (!initOut || err) { free(chunk_buf); return -22; }
 
         MLMultiArray* seedMask = [initOut featureValueForName:@"high_res_mask"].multiArrayValue;
-        resize_mask_1024_to_roi(seedMask, out_masks + seed_idx * f_mask_bytes, roi_w, roi_h);
+        resize_mask_1024_to_roi(seedMask, out_lowres_masks + (size_t)seed_idx * lr_mask_bytes, mask_w, mask_h);
+        record_sample_if_needed(seed_idx, sample_indices, n_samples, chunk_buf, seedMask,
+                                roi_w, roi_h, out_clean_rgba, out_clean_masks);
 
         MLMultiArray* seedBin = make_zero_fp16(@[@1, @1, @1024, @1024], &err);
         {
@@ -406,7 +440,7 @@ int32_t bs_occl_run_edgetam(
                 @"high_res_mask": [MLFeatureValue featureValueWithMultiArray:seedBin],
                 @"object_score": [initOut featureValueForName:@"object_score"],
             } error:&err] error:&err];
-        if (!memSeed || err) return -23;
+        if (!memSeed || err) { free(chunk_buf); return -23; }
 
         EtamMemEntry* seedEntry = (EtamMemEntry*)calloc(1, sizeof(EtamMemEntry));
         float* temporal = (float*)calloc(7 * 64, sizeof(float));
@@ -415,82 +449,116 @@ int32_t bs_occl_run_edgetam(
         ml_to_f32([initOut featureValueForName:@"object_pointer"].multiArrayValue, seedEntry->ptr, 256);
         ml_to_f32([memSeed featureValueForName:@"temporal_positions"].multiArrayValue, temporal, 7 * 64);
 
-        // Allocate reusable bank buffers (zero per-frame heap churn!)
         MLMultiArray* spatialBank = make_zero_fp16(@[@1, @7, @512, @64], &err);
         MLMultiArray* spatialPos  = make_zero_fp16(@[@1, @7, @512, @64], &err);
         MLMultiArray* ptrBank     = make_zero_fp16(@[@1, @16, @256], &err);
         MLMultiArray* attnBias    = make_zero_fp16(@[@1, @1, @1, @3648], &err);
         EtamMemEntry* ring = (EtamMemEntry*)calloc(16, sizeof(EtamMemEntry));
 
-        // Propagate forward (seed+1 .. n-1) then backward (seed-1 .. 0)
-        for (int dir_pass = 0; dir_pass < 2; dir_pass++) {
-            int ring_len = 0;
-            int64_t step = (dir_pass == 0) ? 1 : -1;
-            int64_t cur = (int64_t)seed_idx + step;
-            while (cur >= 0 && cur < (int64_t)n_frames) {
-                @autoreleasepool {
-                    CVPixelBufferRef pb = make_bgra1024_from_rgba(frames_rgba + (size_t)cur * f_rgba_bytes, roi_w, roi_h);
-                    if (!pb) { cur += step; continue; }
-                    id<MLFeatureProvider> enc = [g_etam.encoder predictionFromFeatures:
-                        [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"image": [MLFeatureValue featureValueWithPixelBuffer:pb]} error:&err]
-                        error:&err];
-                    CVPixelBufferRelease(pb);
-                    if (!enc || err) { free(seedEntry); free(temporal); free(ring); return -30; }
+        int (^run_one_frame)(uint64_t, const uint8_t*, int*) = ^int(uint64_t cur, const uint8_t* rgba, int* p_ring_len) {
+            @autoreleasepool {
+                NSError* lerr = nil;
+                CVPixelBufferRef pb = make_bgra1024_from_rgba(rgba, roi_w, roi_h);
+                if (!pb) return -29;
+                id<MLFeatureProvider> enc = [g_etam.encoder predictionFromFeatures:
+                    [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"image": [MLFeatureValue featureValueWithPixelBuffer:pb]} error:&lerr]
+                    error:&lerr];
+                CVPixelBufferRelease(pb);
+                if (!enc || lerr) return -30;
 
-                    memset(spatialBank.dataPointer, 0, (size_t)spatialBank.count * sizeof(_Float16));
-                    memset(spatialPos.dataPointer,  0, (size_t)spatialPos.count  * sizeof(_Float16));
-                    memset(ptrBank.dataPointer,     0, (size_t)ptrBank.count     * sizeof(_Float16));
+                memset(spatialBank.dataPointer, 0, (size_t)spatialBank.count * sizeof(_Float16));
+                memset(spatialPos.dataPointer,  0, (size_t)spatialPos.count  * sizeof(_Float16));
+                memset(ptrBank.dataPointer,     0, (size_t)ptrBank.count     * sizeof(_Float16));
 
-                    _Float16* sb = (_Float16*)spatialBank.dataPointer;
-                    _Float16* sp = (_Float16*)spatialPos.dataPointer;
-                    _Float16* pb_ptr = (_Float16*)ptrBank.dataPointer;
+                _Float16* sb = (_Float16*)spatialBank.dataPointer;
+                _Float16* sp = (_Float16*)spatialPos.dataPointer;
+                _Float16* pb_ptr = (_Float16*)ptrBank.dataPointer;
 
-                    place_mem_slot(seedEntry, 6, 6, temporal, sb, sp);
-                    f32_to_fp16(seedEntry->ptr, pb_ptr, 256);
+                place_mem_slot(seedEntry, 6, 6, temporal, sb, sp);
+                f32_to_fp16(seedEntry->ptr, pb_ptr, 256);
 
-                    int n_sp = ring_len < 6 ? ring_len : 6;
-                    for (int back = 0; back < n_sp; back++) {
-                        int r_idx = ring_len - 1 - back;
-                        place_mem_slot(&ring[r_idx], back, back, temporal, sb, sp);
-                    }
-                    int n_pt = ring_len < 15 ? ring_len : 15;
-                    for (int k = 0; k < n_pt; k++) {
-                        int r_idx = ring_len - 1 - k;
-                        f32_to_fp16(ring[r_idx].ptr, pb_ptr + (size_t)(k + 1) * 256, 256);
-                    }
-
-                    id<MLFeatureProvider> prop = [g_etam.propagator predictionFromFeatures:
-                        [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
-                            @"raw_vision_features": [enc featureValueForName:@"raw_vision_features"],
-                            @"high_res_feature_0":  [enc featureValueForName:@"high_res_feature_0"],
-                            @"high_res_feature_1":  [enc featureValueForName:@"high_res_feature_1"],
-                            @"spatial_bank":        [MLFeatureValue featureValueWithMultiArray:spatialBank],
-                            @"spatial_positions":   [MLFeatureValue featureValueWithMultiArray:spatialPos],
-                            @"pointer_bank":        [MLFeatureValue featureValueWithMultiArray:ptrBank],
-                            @"attention_bias":      [MLFeatureValue featureValueWithMultiArray:attnBias],
-                        } error:&err] error:&err];
-                    if (!prop || err) { free(seedEntry); free(temporal); free(ring); return -31; }
-
-                    MLMultiArray* hiMask = [prop featureValueForName:@"high_res_mask"].multiArrayValue;
-                    resize_mask_1024_to_roi(hiMask, out_masks + (size_t)cur * f_mask_bytes, roi_w, roi_h);
-
-                    float obj_score = 1.0f;
-                    ml_to_f32([prop featureValueForName:@"object_score"].multiArrayValue, &obj_score, 1);
-                    if (obj_score > 0.0f) {
-                        if (ring_len == 15) {
-                            memmove(&ring[0], &ring[1], 14 * sizeof(EtamMemEntry));
-                            ring_len = 14;
-                        }
-                        ml_to_f32([prop featureValueForName:@"memory_features"].multiArrayValue, ring[ring_len].feat, 512 * 64);
-                        ml_to_f32([prop featureValueForName:@"memory_positions"].multiArrayValue, ring[ring_len].pos, 512 * 64);
-                        ml_to_f32([prop featureValueForName:@"object_pointer"].multiArrayValue, ring[ring_len].ptr, 256);
-                        ring_len++;
-                    }
-                    cur += step;
+                int ring_len = *p_ring_len;
+                int n_sp = ring_len < 6 ? ring_len : 6;
+                for (int back = 0; back < n_sp; back++) {
+                    int r_idx = ring_len - 1 - back;
+                    place_mem_slot(&ring[r_idx], back, back, temporal, sb, sp);
                 }
+                int n_pt = ring_len < 15 ? ring_len : 15;
+                for (int k = 0; k < n_pt; k++) {
+                    int r_idx = ring_len - 1 - k;
+                    f32_to_fp16(ring[r_idx].ptr, pb_ptr + (size_t)(k + 1) * 256, 256);
+                }
+
+                id<MLFeatureProvider> prop = [g_etam.propagator predictionFromFeatures:
+                    [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
+                        @"raw_vision_features": [enc featureValueForName:@"raw_vision_features"],
+                        @"high_res_feature_0":  [enc featureValueForName:@"high_res_feature_0"],
+                        @"high_res_feature_1":  [enc featureValueForName:@"high_res_feature_1"],
+                        @"spatial_bank":        [MLFeatureValue featureValueWithMultiArray:spatialBank],
+                        @"spatial_positions":   [MLFeatureValue featureValueWithMultiArray:spatialPos],
+                        @"pointer_bank":        [MLFeatureValue featureValueWithMultiArray:ptrBank],
+                        @"attention_bias":      [MLFeatureValue featureValueWithMultiArray:attnBias],
+                    } error:&lerr] error:&lerr];
+                if (!prop || lerr) return -31;
+
+                MLMultiArray* hiMask = [prop featureValueForName:@"high_res_mask"].multiArrayValue;
+                resize_mask_1024_to_roi(hiMask, out_lowres_masks + (size_t)cur * lr_mask_bytes, mask_w, mask_h);
+                record_sample_if_needed(cur, sample_indices, n_samples, rgba, hiMask,
+                                        roi_w, roi_h, out_clean_rgba, out_clean_masks);
+
+                float obj_score = 1.0f;
+                ml_to_f32([prop featureValueForName:@"object_score"].multiArrayValue, &obj_score, 1);
+                if (obj_score > 0.0f) {
+                    if (ring_len == 15) {
+                        memmove(&ring[0], &ring[1], 14 * sizeof(EtamMemEntry));
+                        ring_len = 14;
+                    }
+                    ml_to_f32([prop featureValueForName:@"memory_features"].multiArrayValue, ring[ring_len].feat, 512 * 64);
+                    ml_to_f32([prop featureValueForName:@"memory_positions"].multiArrayValue, ring[ring_len].pos, 512 * 64);
+                    ml_to_f32([prop featureValueForName:@"object_pointer"].multiArrayValue, ring[ring_len].ptr, 256);
+                    ring_len++;
+                }
+                *p_ring_len = ring_len;
+                return 0;
+            }
+        };
+
+        // Pass A: Forward from seed_idx+1 .. n_frames-1 in bounded CHUNK-frame slices
+        {
+            int ring_len = 0;
+            uint64_t pos = seed_idx + 1;
+            while (pos < n_frames) {
+                uint64_t cnt = (n_frames - pos < CHUNK) ? (n_frames - pos) : CHUNK;
+                int drc = bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + pos, cnt,
+                                                   roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes * (size_t)cnt);
+                if (drc != 0) { free(chunk_buf); free(seedEntry); free(temporal); free(ring); return -32; }
+                for (uint64_t k = 0; k < cnt; k++) {
+                    int r = run_one_frame(pos + k, chunk_buf + (size_t)k * f_rgba_bytes, &ring_len);
+                    if (r != 0) { free(chunk_buf); free(seedEntry); free(temporal); free(ring); return r; }
+                }
+                pos += cnt;
             }
         }
 
+        // Pass B: Backward from seed_idx-1 .. 0 in bounded CHUNK-frame slices
+        if (seed_idx > 0) {
+            int ring_len = 0;
+            uint64_t end_excl = seed_idx;
+            while (end_excl > 0) {
+                uint64_t start = (end_excl > CHUNK) ? (end_excl - CHUNK) : 0;
+                uint64_t cnt = end_excl - start;
+                int drc = bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + start, cnt,
+                                                   roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes * (size_t)cnt);
+                if (drc != 0) { free(chunk_buf); free(seedEntry); free(temporal); free(ring); return -33; }
+                for (int64_t k = (int64_t)cnt - 1; k >= 0; k--) {
+                    int r = run_one_frame(start + (uint64_t)k, chunk_buf + (size_t)k * f_rgba_bytes, &ring_len);
+                    if (r != 0) { free(chunk_buf); free(seedEntry); free(temporal); free(ring); return r; }
+                }
+                end_excl = start;
+            }
+        }
+
+        free(chunk_buf);
         free(seedEntry);
         free(temporal);
         free(ring);
@@ -602,6 +670,7 @@ static const char* kOcclMetalSource =
 "\n"
 "struct TileUniform {\n"
 "    int roiW, roiH;\n"
+"    int maskW, maskH;\n"
 "    int tx0, ty0, tw, th;\n"
 "    int canW, canH;\n"
 "    float h0, h1, h2;\n"
@@ -609,8 +678,22 @@ static const char* kOcclMetalSource =
 "    float h6, h7, h8;\n"
 "    float sigma;\n"
 "    int radius;\n"
+"    int radiusBg;\n"
 "    int dir;\n"
 "};\n"
+"\n"
+"inline float sample_mask_bilinear(const device uchar* maskU8, int mw, int mh, float fx, float fy) {\n"
+"    float x = clamp(fx, 0.0f, float(mw - 1));\n"
+"    float y = clamp(fy, 0.0f, float(mh - 1));\n"
+"    int x0 = int(floor(x)), y0 = int(floor(y));\n"
+"    int x1 = min(x0 + 1, mw - 1), y1 = min(y0 + 1, mh - 1);\n"
+"    float tx = x - float(x0), ty = y - float(y0);\n"
+"    float v00 = float(maskU8[size_t(y0) * size_t(mw) + size_t(x0)]) * (1.0f / 255.0f);\n"
+"    float v10 = float(maskU8[size_t(y0) * size_t(mw) + size_t(x1)]) * (1.0f / 255.0f);\n"
+"    float v01 = float(maskU8[size_t(y1) * size_t(mw) + size_t(x0)]) * (1.0f / 255.0f);\n"
+"    float v11 = float(maskU8[size_t(y1) * size_t(mw) + size_t(x1)]) * (1.0f / 255.0f);\n"
+"    return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);\n"
+"}\n"
 "\n"
 "kernel void k_prep_tile(\n"
 "    constant TileUniform& u                [[buffer(0)]],\n"
@@ -630,17 +713,48 @@ static const char* kOcclMetalSource =
 "    uchar4 p_u8 = frameRgba[size_t(ry) * size_t(u.roiW) + size_t(rx)];\n"
 "    float3 P_lin = rgba8_to_lin(p_u8);\n"
 "\n"
+"    float sxScale = float(u.maskW) / float(u.roiW);\n"
+"    float syScale = float(u.maskH) / float(u.roiH);\n"
 "    float wSum = 0.0f, kSum = 0.0f;\n"
-"    for (int dy = -4; dy <= 4; dy++) {\n"
-"        int yy = clamp(ry + dy, 0, u.roiH - 1);\n"
-"        for (int dx = -4; dx <= 4; dx++) {\n"
-"            int xx = clamp(rx + dx, 0, u.roiW - 1);\n"
-"            float kw = exp(-float(dx * dx + dy * dy) / (2.0f * 2.5f * 2.5f));\n"
-"            wSum += kw * (float(maskU8[size_t(yy) * size_t(u.roiW) + size_t(xx)]) / 255.0f);\n"
+"    for (int dy = -2; dy <= 2; dy++) {\n"
+"        float my = (float(ry + dy * 2) + 0.5f) * syScale - 0.5f;\n"
+"        for (int dx = -2; dx <= 2; dx++) {\n"
+"            float mx = (float(rx + dx * 2) + 0.5f) * sxScale - 0.5f;\n"
+"            float kw = exp(-float(dx * dx + dy * dy) / (2.0f * 1.4f * 1.4f));\n"
+"            wSum += kw * sample_mask_bilinear(maskU8, u.maskW, u.maskH, mx, my);\n"
 "            kSum += kw;\n"
 "        }\n"
 "    }\n"
 "    float wBase = clamp((wSum / kSum - 0.10f) / 0.80f, 0.0f, 1.0f);\n"
+"\n"
+"    // Fill tiny isolated interior EdgeTAM glitches symmetrically:\n"
+"    // (1) Dark hole (< 0.85) completely surrounded by visible sign (> 0.85) at r=48px -> 1.0\n"
+"    // (2) Bright specular island (> 0.20) completely surrounded by opaque fg (< 0.15) at r=20px -> 0.0\n"
+"    if (wBase < 0.85f) {\n"
+"        const int dirs[8][2] = {{48,0},{-48,0},{0,48},{0,-48},{34,34},{-34,34},{34,-34},{-34,-34}};\n"
+"        bool surrounded = true;\n"
+"        for (int di = 0; di < 8; di++) {\n"
+"            float mx = (float(clamp(rx + dirs[di][0], 0, u.roiW - 1)) + 0.5f) * sxScale - 0.5f;\n"
+"            float my = (float(clamp(ry + dirs[di][1], 0, u.roiH - 1)) + 0.5f) * syScale - 0.5f;\n"
+"            if (sample_mask_bilinear(maskU8, u.maskW, u.maskH, mx, my) < 0.85f) {\n"
+"                surrounded = false;\n"
+"                break;\n"
+"            }\n"
+"        }\n"
+"        if (surrounded) wBase = 1.0f;\n"
+"    } else if (wBase > 0.20f) {\n"
+"        const int dirs[8][2] = {{20,0},{-20,0},{0,20},{0,-20},{14,14},{-14,14},{14,-14},{-14,-14}};\n"
+"        bool surroundedFg = true;\n"
+"        for (int di = 0; di < 8; di++) {\n"
+"            float mx = (float(clamp(rx + dirs[di][0], 0, u.roiW - 1)) + 0.5f) * sxScale - 0.5f;\n"
+"            float my = (float(clamp(ry + dirs[di][1], 0, u.roiH - 1)) + 0.5f) * syScale - 0.5f;\n"
+"            if (sample_mask_bilinear(maskU8, u.maskW, u.maskH, mx, my) > 0.15f) {\n"
+"                surroundedFg = false;\n"
+"                break;\n"
+"            }\n"
+"        }\n"
+"        if (surroundedFg) wBase = 0.0f;\n"
+"    }\n"
 "\n"
 "    float fx = float(rx), fy = float(ry);\n"
 "    float d = u.h6 * fx + u.h7 * fy + u.h8;\n"
@@ -742,20 +856,26 @@ static const char* kOcclMetalSource =
 "{\n"
 "    if (int(gid.x) >= u.tw || int(gid.y) >= u.th) return;\n"
 "    int x = int(gid.x), y = int(gid.y);\n"
-"    float2 m = float2(0.0f);\n"
-"    int r = u.radius;\n"
+"    float mFg = 0.0f, mBg = 0.0f;\n"
+"    int rFg = u.radius;\n"
+"    int rBg = u.radiusBg;\n"
+"    int rMax = max(rFg, rBg);\n"
 "    if (u.dir == 0) {\n"
-"        for (int k = -r; k <= r; k++) {\n"
+"        for (int k = -rMax; k <= rMax; k++) {\n"
 "            int xx = clamp(x + k, 0, u.tw - 1);\n"
-"            m = max(m, src[size_t(y) * size_t(u.tw) + size_t(xx)]);\n"
+"            float2 v = src[size_t(y) * size_t(u.tw) + size_t(xx)];\n"
+"            if (abs(k) <= rFg) mFg = max(mFg, v.x);\n"
+"            if (abs(k) <= rBg) mBg = max(mBg, v.y);\n"
 "        }\n"
 "    } else {\n"
-"        for (int k = -r; k <= r; k++) {\n"
+"        for (int k = -rMax; k <= rMax; k++) {\n"
 "            int yy = clamp(y + k, 0, u.th - 1);\n"
-"            m = max(m, src[size_t(yy) * size_t(u.tw) + size_t(x)]);\n"
+"            float2 v = src[size_t(yy) * size_t(u.tw) + size_t(x)];\n"
+"            if (abs(k) <= rFg) mFg = max(mFg, v.x);\n"
+"            if (abs(k) <= rBg) mBg = max(mBg, v.y);\n"
 "        }\n"
 "    }\n"
-"    dst[size_t(y) * size_t(u.tw) + size_t(x)] = m;\n"
+"    dst[size_t(y) * size_t(u.tw) + size_t(x)] = float2(mFg, mBg);\n"
 "}\n"
 "\n"
 "kernel void k_solve_w_and_f(\n"
@@ -785,26 +905,33 @@ static const char* kOcclMetalSource =
 "    float wNear = clamp(n1.w / 0.08f, 0.0f, 1.0f);\n"
 "    float3 F_pure = mix(F_far, F_near, wNear);\n"
 "\n"
-"    // Smoothly feathered transition band weight (eliminates any hard seam at the +-48px band edge!)\n"
+"    // Asymmetric transition band (+22px into sign for fast motion blur, +8px into fg to protect scalp/head!)\n"
 "    float2 bd = bandDil[idx];\n"
 "    float bandW = inQuad * clamp(max(4.0f * wBase * (1.0f - wBase), bd.x * bd.y), 0.0f, 1.0f);\n"
-"    // Protect deep foreground interior core from background bleed\n"
-"    float coreLock = smoothstep(0.85f, 0.98f, n1.w) * (1.0f - smoothstep(0.01f, 0.06f, wBase));\n"
+"    // Reject tiny isolated EdgeTAM false-negative specks on clean sign pixels (where P matches B closely\n"
+"    // and there is no large surrounding foreground body in the wide sigma=24px fgFar support).\n"
+"    float3 dPB0 = P - b4.xyz;\n"
+"    float dPB0_2 = dot(dPB0, dPB0);\n"
+"    if (inQuad > 0.5f && dPB0_2 < 0.0045f && n2.w < 0.40f && wBase < 0.85f) {\n"
+"        outFlinW[idx] = float4(F_pure, 1.0f);\n"
+"        return;\n"
+"    }\n"
+"    // Solid foreground core lock: any pixel >8px inside EdgeTAM's foreground silhouette stays opaque W=0!\n"
+"    float coreLock = (wBase < 0.04f && bd.y < 0.5f)\n"
+"        ? 1.0f\n"
+"        : smoothstep(0.75f, 0.95f, n1.w) * (1.0f - smoothstep(0.01f, 0.08f, wBase));\n"
 "    bandW *= (1.0f - coreLock);\n"
 "    if (bandW <= 1e-3f) {\n"
-"        outFlinW[idx] = float4(F_pure, wBase);\n"
+"        outFlinW[idx] = float4(F_pure, wBase * (1.0f - coreLock));\n"
 "        return;\n"
 "    }\n"
 "\n"
-"    // Shift-tolerant 7x7 background match B_best:\n"
-"    // Absorbs +-3 px warp/rolling-shutter shift on steep bright-letter edges so unoccluded sign\n"
-"    // strokes & their 1px halos NEVER trigger false foreground drops (fixes clear69 & head32 rim!),\n"
-"    // while real foreground pixels (hand/hair) disagree with EVERY B_n in the 7x7 window!\n"
+"    // Tight 3x3 (+/-1px) shift-tolerant background match B_best (prevents cherry-picking distant sign strokes)\n"
 "    float3 B_best = b4.xyz;\n"
-"    float minPB2 = dot(P - B_best, P - B_best);\n"
-"    for (int dy = -3; dy <= 3; dy++) {\n"
+"    float minPB2 = dPB0_2;\n"
+"    for (int dy = -1; dy <= 1; dy++) {\n"
 "        int yy = clamp(y + dy, 0, u.th - 1);\n"
-"        for (int dx = -3; dx <= 3; dx++) {\n"
+"        for (int dx = -1; dx <= 1; dx++) {\n"
 "            int xx = clamp(x + dx, 0, u.tw - 1);\n"
 "            float3 Bn = bLin[size_t(yy) * size_t(u.tw) + size_t(xx)].xyz;\n"
 "            float3 diff = P - Bn;\n"
@@ -816,29 +943,29 @@ static const char* kOcclMetalSource =
 "        }\n"
 "    }\n"
 "\n"
-"    // Closed-form physical linear-RGB unmixing against shift-tolerant B_best: P = W*B_best + (1-W)*F_pure\n"
 "    float3 dBF = B_best - F_pure;\n"
 "    float denom = dot(dBF, dBF);\n"
 "    float W_cf = clamp(dot(P - F_pure, dBF) / (denom + 1e-4f), 0.0f, 1.0f);\n"
 "\n"
-"    // Confidence weight: high where sign & foreground separate clearly, smooth fallback to EdgeTAM on dark-on-dark\n"
-"    float conf = smoothstep(0.005f, 0.032f, denom);\n"
+"    float conf = smoothstep(0.008f, 0.040f, denom);\n"
+"    // One-sided safety: allow full downward pull (W_cf < wBase) to capture fast motion-blur edges\n"
+"    // extending into the sign, while strictly capping upward lifts (W_cf > wBase) so warm skin/hair\n"
+"    // highlights over bright original sign strokes can NEVER punch notches into heads or hands!\n"
+"    if (W_cf > wBase) {\n"
+"        conf *= 0.25f * smoothstep(0.45f, 0.85f, wBase);\n"
+"    } else if (wBase < 0.12f) {\n"
+"        conf *= 0.35f;\n"
+"    }\n"
 "    float W_band = mix(wBase, W_cf, conf);\n"
+"    if (W_band > wBase) {\n"
+"        W_band = min(W_band, wBase + 0.08f * smoothstep(0.45f, 0.85f, wBase));\n"
+"    }\n"
 "\n"
-"    // Symmetric physical guards using shift-tolerant minPB2:\n"
-"    // (a) Foreground guard (hand21): P disagrees with ALL nearby B and matches F -> cap W <= W_cf + 0.04\n"
+"    // Foreground guard: P disagrees with ALL nearby B and matches F -> cap W <= W_cf + 0.04\n"
 "    if (denom > 0.045f && minPB2 > 0.030f && W_cf < 0.65f) {\n"
 "        W_band = min(W_band, W_cf + 0.04f);\n"
 "    }\n"
-"    // (b) Bright-glyph & halo lift (head32 & clear69): P closely matches a nearby sign pixel while disagreeing with F\n"
-"    float3 dPF = P - F_pure;\n"
-"    float dPF2 = dot(dPF, dPF);\n"
-"    if (denom > 0.025f && minPB2 < 0.018f && dPF2 > 0.020f) {\n"
-"        float wLift = smoothstep(0.018f, 0.003f, minPB2);\n"
-"        W_band = max(W_band, wLift);\n"
-"    }\n"
 "\n"
-"    // Smooth feathered blend between wBase and refined W_band!\n"
 "    float W_est = mix(wBase, W_band, bandW);\n"
 "    W_est = mix(W_est, 0.0f, coreLock);\n"
 "\n"
@@ -957,6 +1084,7 @@ typedef struct {
 
 typedef struct {
     int32_t roiW, roiH;
+    int32_t maskW, maskH;
     int32_t tx0, ty0, tw, th;
     int32_t canW, canH;
     float h0, h1, h2;
@@ -964,6 +1092,7 @@ typedef struct {
     float h6, h7, h8;
     float sigma;
     int32_t radius;
+    int32_t radiusBg;
     int32_t dir;
 } TileUniform;
 
@@ -1029,60 +1158,105 @@ static void invert_3x3(const float* m, float* inv) {
     inv[6] = (float)(c02 * id); inv[7] = (float)(c12 * id); inv[8] = (float)(c22 * id);
 }
 
-int32_t bs_occl_refine_sign_metal(
-    const uint8_t* frames_rgba, size_t frames_rgba_len,
-    const uint8_t* masks_u8, size_t masks_u8_len,
+@interface BSRefineStreamCtx : NSObject
+@property (nonatomic, strong) AVAssetReader *reader;
+@property (nonatomic, strong) AVAssetReaderTrackOutput *output;
+@property (nonatomic, assign) double fps;
+@property (nonatomic, assign) uint64_t fromFrame;
+@property (nonatomic, assign) int32_t roiX, roiY, roiW, roiH;
+@property (nonatomic, assign) int32_t maskW, maskH;
+@property (nonatomic, assign) int32_t canW, canH;
+@property (nonatomic, strong) id<MTLBuffer> bufFrame;
+@property (nonatomic, strong) id<MTLBuffer> bufMask;
+@property (nonatomic, strong) id<MTLBuffer> bufBcan;
+@property (nonatomic, strong) id<MTLBuffer> bPlin;
+@property (nonatomic, strong) id<MTLBuffer> bBlin;
+@property (nonatomic, strong) id<MTLBuffer> bFgPre;
+@property (nonatomic, strong) id<MTLBuffer> bTmpF4;
+@property (nonatomic, strong) id<MTLBuffer> bFgNear;
+@property (nonatomic, strong) id<MTLBuffer> bFgFar;
+@property (nonatomic, strong) id<MTLBuffer> bBand0;
+@property (nonatomic, strong) id<MTLBuffer> bBand1;
+@property (nonatomic, strong) id<MTLBuffer> bFlinW;
+@property (nonatomic, strong) id<MTLBuffer> bFgCnt;
+@property (nonatomic, strong) id<MTLBuffer> bOutW;
+@property (nonatomic, strong) id<MTLBuffer> bOutF;
+@end
+@implementation BSRefineStreamCtx
+@end
+
+uint64_t bs_occl_refine_stream_open(
+    const uint8_t* path_ptr, size_t path_len,
+    double fps,
+    uint64_t from_frame,
     uint64_t n_frames,
-    int32_t roi_w, int32_t roi_h,
-    const float* h_inv_roi_all, size_t h_inv_len,
-    const int32_t* tile_boxes, size_t tile_boxes_len,
-    const uint64_t* tile_offsets, size_t tile_offsets_len,
-    uint8_t* out_planar_buf, size_t out_planar_len,
-    uint8_t* out_has_fg, size_t out_has_fg_len)
+    int32_t roi_x, int32_t roi_y, int32_t roi_w, int32_t roi_h,
+    int32_t mask_w, int32_t mask_h,
+    uint64_t max_tile_px,
+    const uint8_t* clean_rgba, size_t clean_rgba_len,
+    const uint8_t* clean_masks, size_t clean_masks_len,
+    const float* clean_h_inv, size_t clean_h_inv_len,
+    uint64_t n_clean)
 {
     @autoreleasepool {
-        if (ensure_metal_init() != 0) return -40;
-        if (n_frames == 0 || h_inv_len < n_frames * 9 || tile_boxes_len < n_frames * 4 ||
-            tile_offsets_len < n_frames || out_has_fg_len < n_frames) return -43;
+        if (ensure_metal_init() != 0) return 0;
+        if (!path_ptr || path_len == 0 || n_frames == 0 || n_clean == 0 || n_clean > 24) return 0;
         size_t f_rgba_bytes = (size_t)roi_w * (size_t)roi_h * 4;
         size_t f_mask_bytes = (size_t)roi_w * (size_t)roi_h;
-        if (frames_rgba_len < f_rgba_bytes * (size_t)n_frames ||
-            masks_u8_len < f_mask_bytes * (size_t)n_frames) return -44;
+        if (clean_rgba_len < f_rgba_bytes * (size_t)n_clean ||
+            clean_masks_len < f_mask_bytes * (size_t)n_clean ||
+            clean_h_inv_len < (size_t)n_clean * 9) return 0;
 
-        // Wrap caller RAM zero-copy or upload into shared MTLBuffers
-        id<MTLBuffer> bufFrames = [g_dev newBufferWithBytes:frames_rgba
-                                                     length:f_rgba_bytes * (size_t)n_frames
-                                                    options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufMasks  = [g_dev newBufferWithBytes:masks_u8
-                                                     length:f_mask_bytes * (size_t)n_frames
-                                                    options:MTLResourceStorageModeShared];
+        NSString* path = [[NSString alloc] initWithBytes:path_ptr length:path_len encoding:NSUTF8StringEncoding];
+        AVURLAsset* asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+        __block NSArray<AVAssetTrack*>* tracks = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [asset loadTracksWithMediaType:AVMediaTypeVideo completionHandler:^(NSArray<AVAssetTrack*>* t, NSError* e) {
+            (void)e; tracks = t; dispatch_semaphore_signal(sem);
+        }];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        if (!tracks || tracks.count == 0) return 0;
 
-        // 1. Build canonical clean plate B_can (1024x512 linear RGB) on GPU
+        NSError* err = nil;
+        AVAssetReader* reader = [[AVAssetReader alloc] initWithAsset:asset error:&err];
+        if (!reader || err) return 0;
+        double t_start = ((double)from_frame / fps) - 1.0;
+        if (t_start < 0.0) t_start = 0.0;
+        double dur = ((double)n_frames / fps) + 2.5;
+        reader.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(t_start, 60000), CMTimeMakeWithSeconds(dur, 60000));
+        AVAssetReaderTrackOutput* output = [[AVAssetReaderTrackOutput alloc]
+            initWithTrack:tracks[0]
+            outputSettings:@{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)}];
+        output.alwaysCopiesSampleData = NO;
+        if (![reader canAddOutput:output]) return 0;
+        [reader addOutput:output];
+        if (![reader startReading]) return 0;
+
         const int32_t canW = 1024, canH = 512;
         id<MTLBuffer> bufBcan = [g_dev newBufferWithLength:(size_t)canW * (size_t)canH * sizeof(float) * 4
                                                    options:MTLResourceStorageModeShared];
-        SampleXform samples[24];
-        int nSamp = (n_frames < 24) ? (int)n_frames : 24;
-        for (int s = 0; s < nSamp; s++) {
-            int fi = (nSamp == 1) ? 0 : (int)((uint64_t)s * (n_frames - 1) / (uint64_t)(nSamp - 1));
-            float fwd[9];
-            invert_3x3(h_inv_roi_all + (size_t)fi * 9, fwd);
-            samples[s].h0 = fwd[0]; samples[s].h1 = fwd[1]; samples[s].h2 = fwd[2];
-            samples[s].h3 = fwd[3]; samples[s].h4 = fwd[4]; samples[s].h5 = fwd[5];
-            samples[s].h6 = fwd[6]; samples[s].h7 = fwd[7]; samples[s].h8 = fwd[8];
-            samples[s].frameIdx = fi;
-            samples[s].pad0 = 0; samples[s].pad1 = 0;
-        }
-        id<MTLBuffer> bufSamples = [g_dev newBufferWithBytes:samples length:sizeof(samples) options:MTLResourceStorageModeShared];
         {
-            CleanPlateUniform cu = { roi_w, roi_h, canW, canH, nSamp };
+            id<MTLBuffer> bResFrames = [g_dev newBufferWithBytes:clean_rgba length:f_rgba_bytes * (size_t)n_clean options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bResMasks  = [g_dev newBufferWithBytes:clean_masks length:f_mask_bytes * (size_t)n_clean options:MTLResourceStorageModeShared];
+            SampleXform samples[24];
+            for (uint64_t s = 0; s < n_clean; s++) {
+                float fwd[9];
+                invert_3x3(clean_h_inv + (size_t)s * 9, fwd);
+                samples[s].h0 = fwd[0]; samples[s].h1 = fwd[1]; samples[s].h2 = fwd[2];
+                samples[s].h3 = fwd[3]; samples[s].h4 = fwd[4]; samples[s].h5 = fwd[5];
+                samples[s].h6 = fwd[6]; samples[s].h7 = fwd[7]; samples[s].h8 = fwd[8];
+                samples[s].frameIdx = (int32_t)s;
+                samples[s].pad0 = 0; samples[s].pad1 = 0;
+            }
+            id<MTLBuffer> bSamps = [g_dev newBufferWithBytes:samples length:sizeof(samples) options:MTLResourceStorageModeShared];
+            CleanPlateUniform cu = { roi_w, roi_h, canW, canH, (int32_t)n_clean };
             id<MTLCommandBuffer> cb = [g_queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:g_psoClean];
             [enc setBytes:&cu length:sizeof(cu) atIndex:0];
-            [enc setBuffer:bufSamples offset:0 atIndex:1];
-            [enc setBuffer:bufFrames offset:0 atIndex:2];
-            [enc setBuffer:bufMasks offset:0 atIndex:3];
+            [enc setBuffer:bSamps offset:0 atIndex:1];
+            [enc setBuffer:bResFrames offset:0 atIndex:2];
+            [enc setBuffer:bResMasks offset:0 atIndex:3];
             [enc setBuffer:bufBcan offset:0 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((canW + 15) / 16, (canH + 15) / 16, 1)
                 threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -1091,180 +1265,216 @@ int32_t bs_occl_refine_sign_metal(
             [cb waitUntilCompleted];
         }
 
-        // Find max tile pixels to allocate reusable GPU scratch buffers ONCE across all frames!
-        size_t maxPx = 1;
-        for (uint64_t i = 0; i < n_frames; i++) {
-            size_t tw = (size_t)tile_boxes[i * 4 + 2];
-            size_t th = (size_t)tile_boxes[i * 4 + 3];
-            if (tw * th > maxPx) maxPx = tw * th;
+        size_t maxPx = (max_tile_px > 0) ? (size_t)max_tile_px : 1;
+        BSRefineStreamCtx* ctx = [BSRefineStreamCtx new];
+        ctx.reader = reader;
+        ctx.output = output;
+        ctx.fps = fps;
+        ctx.fromFrame = from_frame;
+        ctx.roiX = roi_x; ctx.roiY = roi_y; ctx.roiW = roi_w; ctx.roiH = roi_h;
+        ctx.maskW = mask_w; ctx.maskH = mask_h;
+        ctx.canW = canW; ctx.canH = canH;
+        ctx.bufBcan = bufBcan;
+        ctx.bufFrame = [g_dev newBufferWithLength:f_rgba_bytes options:MTLResourceStorageModeShared];
+        ctx.bufMask  = [g_dev newBufferWithLength:(size_t)mask_w * (size_t)mask_h options:MTLResourceStorageModeShared];
+        ctx.bPlin    = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
+        ctx.bBlin    = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
+        ctx.bFgPre   = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
+        ctx.bTmpF4   = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
+        ctx.bFgNear  = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
+        ctx.bFgFar   = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
+        ctx.bBand0   = [g_dev newBufferWithLength:maxPx * 8  options:MTLResourceStorageModePrivate];
+        ctx.bBand1   = [g_dev newBufferWithLength:maxPx * 8  options:MTLResourceStorageModePrivate];
+        ctx.bFlinW   = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
+        ctx.bFgCnt   = [g_dev newBufferWithLength:16         options:MTLResourceStorageModeShared];
+        ctx.bOutW    = [g_dev newBufferWithLength:maxPx      options:MTLResourceStorageModeShared];
+        ctx.bOutF    = [g_dev newBufferWithLength:maxPx * 3  options:MTLResourceStorageModeShared];
+        return (uint64_t)(uintptr_t)CFBridgingRetain(ctx);
+    }
+}
+
+int32_t bs_occl_refine_stream_frame(
+    uint64_t ctx_ptr,
+    const uint8_t* mask_lowres, size_t mask_lowres_len,
+    const float* hi, size_t hi_len,
+    int32_t tx0, int32_t ty0, int32_t tw, int32_t th,
+    uint8_t* out_planar, size_t out_planar_len)
+{
+    @autoreleasepool {
+        if (!ctx_ptr || !mask_lowres || !hi || hi_len < 9) return -1;
+        BSRefineStreamCtx* ctx = (__bridge BSRefineStreamCtx*)(void*)(uintptr_t)ctx_ptr;
+        size_t lr_bytes = (size_t)ctx.maskW * (size_t)ctx.maskH;
+        if (mask_lowres_len < lr_bytes) return -2;
+
+        bool got_frame = false;
+        while (!got_frame) {
+            CMSampleBufferRef sb = [ctx.output copyNextSampleBuffer];
+            if (!sb) return -3;
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+            int64_t fidx = (int64_t)llround(CMTimeGetSeconds(pts) * ctx.fps);
+            if (fidx < (int64_t)ctx.fromFrame) {
+                CFRelease(sb);
+                continue;
+            }
+            CVImageBufferRef img = CMSampleBufferGetImageBuffer(sb);
+            if (!img) { CFRelease(sb); continue; }
+            CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+            int32_t bw = (int32_t)CVPixelBufferGetWidth(img);
+            int32_t bh = (int32_t)CVPixelBufferGetHeight(img);
+            size_t bpr = CVPixelBufferGetBytesPerRow(img);
+            const uint8_t* base = (const uint8_t*)CVPixelBufferGetBaseAddress(img);
+            uint8_t* dst = (uint8_t*)ctx.bufFrame.contents;
+            for (int32_t y = 0; y < ctx.roiH; y++) {
+                int32_t sy = ctx.roiY + y;
+                if (sy < 0) sy = 0;
+                if (sy >= bh) sy = bh - 1;
+                const uint8_t* srow = base + (size_t)sy * bpr;
+                uint8_t* drow = dst + (size_t)y * (size_t)ctx.roiW * 4;
+                int32_t x0 = ctx.roiX < 0 ? 0 : (ctx.roiX >= bw ? bw - 1 : ctx.roiX);
+                int32_t cw = ctx.roiW;
+                if (x0 + cw > bw) cw = bw - x0;
+                const uint8_t* sp = srow + (size_t)x0 * 4;
+                for (int32_t x = 0; x < cw; x++) {
+                    drow[x * 4 + 0] = sp[x * 4 + 2];
+                    drow[x * 4 + 1] = sp[x * 4 + 1];
+                    drow[x * 4 + 2] = sp[x * 4 + 0];
+                    drow[x * 4 + 3] = 255;
+                }
+                for (int32_t x = cw; x < ctx.roiW; x++) {
+                    drow[x * 4 + 0] = 0; drow[x * 4 + 1] = 0; drow[x * 4 + 2] = 0; drow[x * 4 + 3] = 255;
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+            CFRelease(sb);
+            got_frame = true;
         }
-        id<MTLBuffer> bPlin   = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> bBlin   = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> bFgPre  = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> bTmpF4  = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> bFgNear = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> bFgFar  = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> bBand0  = [g_dev newBufferWithLength:maxPx * 8  options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> bBand1  = [g_dev newBufferWithLength:maxPx * 8  options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> bFlinW  = [g_dev newBufferWithLength:maxPx * 16 options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> bFgCnt  = [g_dev newBufferWithLength:16         options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bOutW   = [g_dev newBufferWithLength:maxPx      options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bOutF   = [g_dev newBufferWithLength:maxPx * 3  options:MTLResourceStorageModeShared];
 
+        if (tw <= 0 || th <= 0) return 0;
+        memcpy(ctx.bufMask.contents, mask_lowres, lr_bytes);
+
+        TileUniform u = {
+            ctx.roiW, ctx.roiH, ctx.maskW, ctx.maskH,
+            tx0, ty0, tw, th, ctx.canW, ctx.canH,
+            hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7], hi[8],
+            12.0f, 22, 8, 0
+        };
         MTLSize tg = MTLSizeMake(16, 16, 1);
+        MTLSize grid = MTLSizeMake(((NSUInteger)tw + 15) / 16, ((NSUInteger)th + 15) / 16, 1);
 
-        // 2. Refine every frame on Metal GPU (clear frames exit immediately in <0.1 ms!)
-        for (uint64_t i = 0; i < n_frames; i++) {
-            int32_t tx0 = tile_boxes[i * 4 + 0];
-            int32_t ty0 = tile_boxes[i * 4 + 1];
-            int32_t tw  = tile_boxes[i * 4 + 2];
-            int32_t th  = tile_boxes[i * 4 + 3];
-            if (tw <= 0 || th <= 0) {
-                out_has_fg[i] = 0;
-                continue;
-            }
-            const float* hi = h_inv_roi_all + (size_t)i * 9;
-            TileUniform u = {
-                roi_w, roi_h, tx0, ty0, tw, th, canW, canH,
-                hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7], hi[8],
-                12.0f, 36, 0
-            };
-            MTLSize grid = MTLSizeMake(((NSUInteger)tw + 15) / 16, ((NSUInteger)th + 15) / 16, 1);
-
-            // Step A: Prep tile & count occluded pixels inside eroded quad
-            *(uint32_t*)bFgCnt.contents = 0u;
-            {
-                id<MTLCommandBuffer> cb = [g_queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:g_psoPrep];
-                [enc setBytes:&u length:sizeof(u) atIndex:0];
-                [enc setBuffer:bufFrames offset:(size_t)i * f_rgba_bytes atIndex:1];
-                [enc setBuffer:bufMasks  offset:(size_t)i * f_mask_bytes atIndex:2];
-                [enc setBuffer:bufBcan   offset:0 atIndex:3];
-                [enc setBuffer:bPlin     offset:0 atIndex:4];
-                [enc setBuffer:bBlin     offset:0 atIndex:5];
-                [enc setBuffer:bFgCnt    offset:0 atIndex:6];
-                [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-            }
-
-            uint32_t fgCount = *(uint32_t*)bFgCnt.contents;
-            if (fgCount < 80u) {
-                out_has_fg[i] = 0;
-                continue;
-            }
-            out_has_fg[i] = 1;
-
-            // Step B..E: Full GPU pipeline in ONE command buffer!
+        *(uint32_t*)ctx.bFgCnt.contents = 0u;
+        {
             id<MTLCommandBuffer> cb = [g_queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-            // Erode pure foreground core + init band flags
-            [enc setComputePipelineState:g_psoErode];
+            [enc setComputePipelineState:g_psoPrep];
             [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bPlin   offset:0 atIndex:1];
-            [enc setBuffer:bBlin   offset:0 atIndex:2];
-            [enc setBuffer:bFgPre  offset:0 atIndex:3];
-            [enc setBuffer:bBand0  offset:0 atIndex:4];
+            [enc setBuffer:ctx.bufFrame offset:0 atIndex:1];
+            [enc setBuffer:ctx.bufMask  offset:0 atIndex:2];
+            [enc setBuffer:ctx.bufBcan  offset:0 atIndex:3];
+            [enc setBuffer:ctx.bPlin    offset:0 atIndex:4];
+            [enc setBuffer:ctx.bBlin    offset:0 atIndex:5];
+            [enc setBuffer:ctx.bFgCnt   offset:0 atIndex:6];
             [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            // Near Gaussian diffusion (sigma=12, r=32)
-            u.sigma = 12.0f; u.radius = 32; u.dir = 0;
-            [enc setComputePipelineState:g_psoGauss];
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bFgPre offset:0 atIndex:1];
-            [enc setBuffer:bTmpF4 offset:0 atIndex:2];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            u.dir = 1;
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bTmpF4  offset:0 atIndex:1];
-            [enc setBuffer:bFgNear offset:0 atIndex:2];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            // Far Gaussian diffusion (sigma=40, r=72)
-            u.sigma = 40.0f; u.radius = 72; u.dir = 0;
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bFgPre offset:0 atIndex:1];
-            [enc setBuffer:bTmpF4 offset:0 atIndex:2];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            u.dir = 1;
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bTmpF4 offset:0 atIndex:1];
-            [enc setBuffer:bFgFar offset:0 atIndex:2];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            // Boundary band dilation (+-48px)
-            u.radius = 48; u.dir = 0;
-            [enc setComputePipelineState:g_psoDilate];
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bBand0 offset:0 atIndex:1];
-            [enc setBuffer:bBand1 offset:0 atIndex:2];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            u.dir = 1;
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bBand1 offset:0 atIndex:1];
-            [enc setBuffer:bBand0 offset:0 atIndex:2];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            // Closed-form linear-RGB unmix + confidence + shift-tolerant 7x7 bright-glyph guard!
-            [enc setComputePipelineState:g_psoSolve];
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bPlin   offset:0 atIndex:1];
-            [enc setBuffer:bBlin   offset:0 atIndex:2];
-            [enc setBuffer:bFgNear offset:0 atIndex:3];
-            [enc setBuffer:bFgFar  offset:0 atIndex:4];
-            [enc setBuffer:bBand0  offset:0 atIndex:5];
-            [enc setBuffer:bFlinW  offset:0 atIndex:6];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            // Smooth the +-48px band mask with a 2-pass separable box/Gauss feather (stored in bBand0)
-            // First reuse bTmpF4/bFgFar? Even simpler: reuse k_dilate_sep_f2 with sigma-smoothed band inside k_solve_w_and_f
-            // Pass postFgCounter in bFgCnt (reset to 0) to detect frames that became 100% clear after shift-tolerant glyph lift!
-            *(uint32_t*)bFgCnt.contents = 0u;
-
-            // 5x5 Joint-bilateral polish & pack full-res W (Plane 0)
-            [enc setComputePipelineState:g_psoPolish];
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bPlin  offset:0 atIndex:1];
-            [enc setBuffer:bFlinW offset:0 atIndex:2];
-            [enc setBuffer:bOutW  offset:0 atIndex:3];
-            [enc setBuffer:bFgCnt offset:0 atIndex:4];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            // Pack half-res pure-core F_local RGB8 (Plane 1)
-            NSUInteger hw = ((NSUInteger)tw + 1) / 2;
-            NSUInteger hh = ((NSUInteger)th + 1) / 2;
-            [enc setComputePipelineState:g_psoPackF];
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:bFlinW offset:0 atIndex:1];
-            [enc setBuffer:bOutF  offset:0 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((hw + 15) / 16, (hh + 15) / 16, 1)
-                threadsPerThreadgroup:tg];
-
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-
-            uint32_t postFg = *(uint32_t*)bFgCnt.contents;
-            if (postFg < 200u) {
-                // Frame is completely unoccluded after shift-tolerant refinement -> zero-byte clear frame!
-                out_has_fg[i] = 0;
-                continue;
-            }
-
-            size_t wBytes = (size_t)tw * (size_t)th;
-            size_t fBytes = (size_t)hw * (size_t)hh * 3;
-            uint64_t outOff = tile_offsets[i];
-            if (outOff + wBytes + fBytes <= out_planar_len) {
-                memcpy(out_planar_buf + outOff, bOutW.contents, wBytes);
-                memcpy(out_planar_buf + outOff + wBytes, bOutF.contents, fBytes);
-            }
         }
-        return 0;
+        if (*(uint32_t*)ctx.bFgCnt.contents < 80u) return 0;
+
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        [enc setComputePipelineState:g_psoErode];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
+        [enc setBuffer:ctx.bBlin  offset:0 atIndex:2];
+        [enc setBuffer:ctx.bFgPre offset:0 atIndex:3];
+        [enc setBuffer:ctx.bBand0 offset:0 atIndex:4];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+        u.sigma = 12.0f; u.radius = 32; u.dir = 0;
+        [enc setComputePipelineState:g_psoGauss];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bFgPre offset:0 atIndex:1];
+        [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:2];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        u.dir = 1;
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bTmpF4  offset:0 atIndex:1];
+        [enc setBuffer:ctx.bFgNear offset:0 atIndex:2];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+        u.sigma = 40.0f; u.radius = 72; u.dir = 0;
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bFgPre offset:0 atIndex:1];
+        [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:2];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        u.dir = 1;
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:1];
+        [enc setBuffer:ctx.bFgFar offset:0 atIndex:2];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+        // Asymmetric boundary dilation: +22px outward into sign (fast limbs), +8px inward into fg (protects scalp!)
+        u.radius = 22; u.radiusBg = 8; u.dir = 0;
+        [enc setComputePipelineState:g_psoDilate];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bBand0 offset:0 atIndex:1];
+        [enc setBuffer:ctx.bBand1 offset:0 atIndex:2];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        u.dir = 1;
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bBand1 offset:0 atIndex:1];
+        [enc setBuffer:ctx.bBand0 offset:0 atIndex:2];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+        [enc setComputePipelineState:g_psoSolve];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bPlin   offset:0 atIndex:1];
+        [enc setBuffer:ctx.bBlin   offset:0 atIndex:2];
+        [enc setBuffer:ctx.bFgNear offset:0 atIndex:3];
+        [enc setBuffer:ctx.bFgFar  offset:0 atIndex:4];
+        [enc setBuffer:ctx.bBand0  offset:0 atIndex:5];
+        [enc setBuffer:ctx.bFlinW  offset:0 atIndex:6];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+        *(uint32_t*)ctx.bFgCnt.contents = 0u;
+        [enc setComputePipelineState:g_psoPolish];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
+        [enc setBuffer:ctx.bFlinW offset:0 atIndex:2];
+        [enc setBuffer:ctx.bOutW  offset:0 atIndex:3];
+        [enc setBuffer:ctx.bFgCnt offset:0 atIndex:4];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+        NSUInteger hw = ((NSUInteger)tw + 1) / 2;
+        NSUInteger hh = ((NSUInteger)th + 1) / 2;
+        [enc setComputePipelineState:g_psoPackF];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bFlinW offset:0 atIndex:1];
+        [enc setBuffer:ctx.bOutF  offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((hw + 15) / 16, (hh + 15) / 16, 1)
+            threadsPerThreadgroup:tg];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        if (*(uint32_t*)ctx.bFgCnt.contents < 200u) return 0;
+
+        size_t wBytes = (size_t)tw * (size_t)th;
+        size_t fBytes = (size_t)hw * (size_t)hh * 3;
+        if (wBytes + fBytes > out_planar_len) return -4;
+        memcpy(out_planar, ctx.bOutW.contents, wBytes);
+        memcpy(out_planar + wBytes, ctx.bOutF.contents, fBytes);
+        return 1;
     }
+}
+
+int32_t bs_occl_refine_stream_close(uint64_t ctx_ptr) {
+    if (!ctx_ptr) return 0;
+    @autoreleasepool {
+        BSRefineStreamCtx* ctx = (BSRefineStreamCtx*)CFBridgingRelease((void*)(uintptr_t)ctx_ptr);
+        if (ctx.reader) [ctx.reader cancelReading];
+    }
+    return 0;
 }
