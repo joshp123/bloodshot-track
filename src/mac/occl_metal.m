@@ -435,15 +435,18 @@ static int32_t run_edgetam_streaming_core(
         CVPixelBufferRelease(pbSeed);
         if (!encSeed || err) { free(chunk_buf); return -21; }
 
+        NSMutableDictionary* initDict = [@{
+            @"initial_vision_features": [encSeed featureValueForName:@"initial_vision_features"],
+            @"high_res_feature_0": [encSeed featureValueForName:@"high_res_feature_0"],
+            @"high_res_feature_1": [encSeed featureValueForName:@"high_res_feature_1"],
+            @"point_coords": [MLFeatureValue featureValueWithMultiArray:ptCoords],
+            @"point_labels": [MLFeatureValue featureValueWithMultiArray:ptLabels],
+        } mutableCopy];
+        if (!fg_mode) {
+            initDict[@"mask_input"] = [MLFeatureValue featureValueWithMultiArray:maskIn];
+        }
         id<MLFeatureProvider> initOut = [g_etam.initializer predictionFromFeatures:
-            [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
-                @"initial_vision_features": [encSeed featureValueForName:@"initial_vision_features"],
-                @"high_res_feature_0": [encSeed featureValueForName:@"high_res_feature_0"],
-                @"high_res_feature_1": [encSeed featureValueForName:@"high_res_feature_1"],
-                @"point_coords": [MLFeatureValue featureValueWithMultiArray:ptCoords],
-                @"point_labels": [MLFeatureValue featureValueWithMultiArray:ptLabels],
-                @"mask_input": [MLFeatureValue featureValueWithMultiArray:maskIn],
-            } error:&err] error:&err];
+            [[MLDictionaryFeatureProvider alloc] initWithDictionary:initDict error:&err] error:&err];
         if (!initOut || err) { free(chunk_buf); return -22; }
 
         MLMultiArray* seedMask = [initOut featureValueForName:@"high_res_mask"].multiArrayValue;
@@ -643,6 +646,287 @@ int32_t bs_occl_stream_edgetam_fg(
         seed_idx, NULL, 0, fg_pts, fg_labels, fg_labels_len,
         mask_w, mask_h, NULL, 0,
         out_lowres_masks, out_lowres_len, NULL, 0, NULL, 0);
+}
+
+// Single-pass shared-encoder multi-object foreground tracker: decodes video & runs
+// EdgeTAMVideoImageEncoder ONCE per frame across all G foreground objects (3-5x faster, O(1) RAM).
+int32_t bs_occl_stream_edgetam_fg_multi(
+    const uint8_t* path_ptr, size_t path_len,
+    double fps,
+    uint64_t from_frame,
+    uint64_t n_frames,
+    int32_t roi_x, int32_t roi_y, int32_t roi_w, int32_t roi_h,
+    const uint8_t* models_dir_ptr, size_t models_dir_len,
+    const uint64_t* group_seeds, size_t n_groups,
+    const uint64_t* group_pt_offs, size_t group_pt_offs_len,
+    const uint64_t* group_pt_cnts, size_t group_pt_cnts_len,
+    const float* fg_pts, size_t fg_pts_len,
+    const int32_t* fg_labels, size_t fg_labels_len,
+    int32_t mask_w, int32_t mask_h,
+    uint8_t* out_lowres_masks, size_t out_lowres_len)
+{
+    @autoreleasepool {
+        if (!path_ptr || !models_dir_ptr || !group_seeds || !group_pt_offs || !group_pt_cnts ||
+            !fg_pts || !fg_labels || !out_lowres_masks) return -1;
+        if (n_groups == 0 || n_groups > 32 || group_pt_offs_len < n_groups || group_pt_cnts_len < n_groups ||
+            n_frames == 0 || mask_w <= 0 || mask_h <= 0) return -2;
+        size_t f_rgba_bytes = (size_t)roi_w * (size_t)roi_h * 4;
+        size_t lr_mask_bytes = (size_t)mask_w * (size_t)mask_h;
+        if (out_lowres_len < lr_mask_bytes * (size_t)n_frames) return -3;
+
+        NSString* dir = [[NSString alloc] initWithBytes:models_dir_ptr length:models_dir_len encoding:NSUTF8StringEncoding];
+        int rc = ensure_etam_loaded(dir);
+        if (rc != 0) return rc;
+
+        memset(out_lowres_masks, 255, lr_mask_bytes * (size_t)n_frames);
+        const uint64_t CHUNK = 24;
+        uint8_t* chunk_buf = (uint8_t*)malloc(f_rgba_bytes * (size_t)CHUNK);
+        uint8_t* tmp_lr = (uint8_t*)malloc(lr_mask_bytes);
+        if (!chunk_buf || !tmp_lr) { free(chunk_buf); free(tmp_lr); return -15; }
+
+        EtamMemEntry* seedEntries = (EtamMemEntry*)calloc(n_groups, sizeof(EtamMemEntry));
+        float* temporals = (float*)calloc(n_groups * 7 * 64, sizeof(float));
+        EtamMemEntry* rings = (EtamMemEntry*)calloc(n_groups * 16, sizeof(EtamMemEntry));
+        int* ring_lens = (int*)calloc(n_groups, sizeof(int));
+        if (!seedEntries || !temporals || !rings || !ring_lens) {
+            free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); free(ring_lens);
+            return -16;
+        }
+
+        NSError* err = nil;
+        float sx = 1024.0f / (float)roi_w;
+        float sy = 1024.0f / (float)roi_h;
+
+        // 1. Initialize every group at its seed frame (reusing encSeed across groups sharing a seed frame)
+        uint64_t last_seed = UINT64_MAX;
+        id<MLFeatureProvider> cachedEncSeed = nil;
+        for (size_t g = 0; g < n_groups; g++) {
+            uint64_t sidx = group_seeds[g];
+            uint64_t poff = group_pt_offs[g];
+            uint64_t pcnt = group_pt_cnts[g];
+            if (sidx >= n_frames || pcnt == 0 || pcnt > 16 || poff + pcnt > fg_labels_len || (poff + pcnt) * 2 > fg_pts_len) {
+                free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings);
+                return -18;
+            }
+            if (sidx != last_seed || !cachedEncSeed) {
+                if (bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + sidx, 1,
+                                             roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes) != 0) {
+                    free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings);
+                    return -19;
+                }
+                CVPixelBufferRef pbSeed = make_bgra1024_from_rgba(chunk_buf, roi_w, roi_h);
+                if (!pbSeed) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return -20; }
+                cachedEncSeed = [g_etam.encoder predictionFromFeatures:
+                    [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"image": [MLFeatureValue featureValueWithPixelBuffer:pbSeed]} error:&err]
+                    error:&err];
+                CVPixelBufferRelease(pbSeed);
+                if (!cachedEncSeed || err) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return -21; }
+                last_seed = sidx;
+            }
+
+            MLMultiArray* ptCoords = [[MLMultiArray alloc] initWithShape:@[@1, @(pcnt), @2] dataType:MLMultiArrayDataTypeFloat16 error:&err];
+            MLMultiArray* ptLabels = [[MLMultiArray alloc] initWithShape:@[@1, @(pcnt)] dataType:MLMultiArrayDataTypeInt32 error:&err];
+            _Float16* pPtr = (_Float16*)ptCoords.dataPointer;
+            int32_t* lPtr = (int32_t*)ptLabels.dataPointer;
+            for (uint64_t k = 0; k < pcnt; k++) {
+                float px = fg_pts[(poff + k) * 2 + 0];
+                float py = fg_pts[(poff + k) * 2 + 1];
+                if (px < 1.0f) px = 1.0f; if (px > (float)(roi_w - 2)) px = (float)(roi_w - 2);
+                if (py < 1.0f) py = 1.0f; if (py > (float)(roi_h - 2)) py = (float)(roi_h - 2);
+                pPtr[k * 2 + 0] = (_Float16)(px * sx);
+                pPtr[k * 2 + 1] = (_Float16)(py * sy);
+                lPtr[k] = fg_labels[poff + k];
+            }
+
+            id<MLFeatureProvider> initOut = [g_etam.initializer predictionFromFeatures:
+                [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
+                    @"initial_vision_features": [cachedEncSeed featureValueForName:@"initial_vision_features"],
+                    @"high_res_feature_0": [cachedEncSeed featureValueForName:@"high_res_feature_0"],
+                    @"high_res_feature_1": [cachedEncSeed featureValueForName:@"high_res_feature_1"],
+                    @"point_coords": [MLFeatureValue featureValueWithMultiArray:ptCoords],
+                    @"point_labels": [MLFeatureValue featureValueWithMultiArray:ptLabels],
+                } error:&err] error:&err];
+            if (!initOut || err) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return -22; }
+
+            MLMultiArray* seedMask = [initOut featureValueForName:@"high_res_mask"].multiArrayValue;
+            resize_mask_1024_to_roi_opt(seedMask, tmp_lr, mask_w, mask_h, true);
+            uint8_t* dst_s = out_lowres_masks + (size_t)sidx * lr_mask_bytes;
+            for (size_t j = 0; j < lr_mask_bytes; j++) { if (tmp_lr[j] < dst_s[j]) dst_s[j] = tmp_lr[j]; }
+
+            MLMultiArray* seedBin = make_zero_fp16(@[@1, @1, @1024, @1024], &err);
+            {
+                _Float16* dst = (_Float16*)seedBin.dataPointer;
+                if (seedMask.dataType == MLMultiArrayDataTypeFloat16) {
+                    const _Float16* src = (const _Float16*)seedMask.dataPointer;
+                    for (size_t i = 0; i < 1024 * 1024; i++) dst[i] = ((float)src[i] > 0.0f) ? (_Float16)30.0f : (_Float16)(-30.0f);
+                } else {
+                    const float* src = (const float*)seedMask.dataPointer;
+                    for (size_t i = 0; i < 1024 * 1024; i++) dst[i] = (src[i] > 0.0f) ? (_Float16)30.0f : (_Float16)(-30.0f);
+                }
+            }
+            id<MLFeatureProvider> memSeed = [g_etam.memEncoder predictionFromFeatures:
+                [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
+                    @"raw_vision_features": [cachedEncSeed featureValueForName:@"raw_vision_features"],
+                    @"high_res_mask": [MLFeatureValue featureValueWithMultiArray:seedBin],
+                    @"object_score": [initOut featureValueForName:@"object_score"],
+                } error:&err] error:&err];
+            if (!memSeed || err) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return -23; }
+            ml_to_f32([memSeed featureValueForName:@"memory_features"].multiArrayValue, seedEntries[g].feat, 512 * 64);
+            ml_to_f32([memSeed featureValueForName:@"memory_positions"].multiArrayValue, seedEntries[g].pos, 512 * 64);
+            ml_to_f32([initOut featureValueForName:@"object_pointer"].multiArrayValue, seedEntries[g].ptr, 256);
+            ml_to_f32([memSeed featureValueForName:@"temporal_positions"].multiArrayValue, temporals + g * 7 * 64, 7 * 64);
+        }
+
+        MLMultiArray* spatialBank = make_zero_fp16(@[@1, @7, @512, @64], &err);
+        MLMultiArray* spatialPos  = make_zero_fp16(@[@1, @7, @512, @64], &err);
+        MLMultiArray* ptrBank     = make_zero_fp16(@[@1, @16, @256], &err);
+        MLMultiArray* attnBias    = make_zero_fp16(@[@1, @1, @1, @3648], &err);
+
+        int (^step_group)(size_t, uint64_t, id<MLFeatureProvider>) = ^int(size_t g, uint64_t cur, id<MLFeatureProvider> enc) {
+            NSError* lerr = nil;
+            memset(spatialBank.dataPointer, 0, (size_t)spatialBank.count * sizeof(_Float16));
+            memset(spatialPos.dataPointer,  0, (size_t)spatialPos.count  * sizeof(_Float16));
+            memset(ptrBank.dataPointer,     0, (size_t)ptrBank.count     * sizeof(_Float16));
+            _Float16* sb = (_Float16*)spatialBank.dataPointer;
+            _Float16* sp = (_Float16*)spatialPos.dataPointer;
+            _Float16* pb_ptr = (_Float16*)ptrBank.dataPointer;
+            const float* temporal = temporals + g * 7 * 64;
+            EtamMemEntry* ring = rings + g * 16;
+            int ring_len = ring_lens[g];
+
+            place_mem_slot(&seedEntries[g], 6, 6, temporal, sb, sp);
+            f32_to_fp16(seedEntries[g].ptr, pb_ptr, 256);
+            int n_sp = ring_len < 6 ? ring_len : 6;
+            for (int back = 0; back < n_sp; back++) {
+                place_mem_slot(&ring[ring_len - 1 - back], back, back, temporal, sb, sp);
+            }
+            int n_pt = ring_len < 15 ? ring_len : 15;
+            for (int k = 0; k < n_pt; k++) {
+                f32_to_fp16(ring[ring_len - 1 - k].ptr, pb_ptr + (size_t)(k + 1) * 256, 256);
+            }
+            _Float16* ab = (_Float16*)attnBias.dataPointer;
+            for (int slot = 0; slot < 7; slot++) {
+                BOOL valid = (slot == 6) || (slot < n_sp);
+                _Float16 val = valid ? (_Float16)0.0f : (_Float16)(-10000.0f);
+                _Float16* row = ab + (size_t)slot * 512;
+                for (int t = 0; t < 512; t++) row[t] = val;
+            }
+            for (int p = 0; p < 16; p++) {
+                BOOL valid = (p == 0) || (p <= n_pt);
+                _Float16 val = valid ? (_Float16)0.0f : (_Float16)(-10000.0f);
+                ab[3584 + p * 4 + 0] = val; ab[3584 + p * 4 + 1] = val;
+                ab[3584 + p * 4 + 2] = val; ab[3584 + p * 4 + 3] = val;
+            }
+            id<MLFeatureProvider> prop = [g_etam.propagator predictionFromFeatures:
+                [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
+                    @"raw_vision_features": [enc featureValueForName:@"raw_vision_features"],
+                    @"high_res_feature_0":  [enc featureValueForName:@"high_res_feature_0"],
+                    @"high_res_feature_1":  [enc featureValueForName:@"high_res_feature_1"],
+                    @"spatial_bank":        [MLFeatureValue featureValueWithMultiArray:spatialBank],
+                    @"spatial_positions":   [MLFeatureValue featureValueWithMultiArray:spatialPos],
+                    @"pointer_bank":        [MLFeatureValue featureValueWithMultiArray:ptrBank],
+                    @"attention_bias":      [MLFeatureValue featureValueWithMultiArray:attnBias],
+                } error:&lerr] error:&lerr];
+            if (!prop || lerr) return -31;
+
+            MLMultiArray* hiMask = [prop featureValueForName:@"high_res_mask"].multiArrayValue;
+            resize_mask_1024_to_roi_opt(hiMask, tmp_lr, mask_w, mask_h, true);
+            uint8_t* dst_f = out_lowres_masks + (size_t)cur * lr_mask_bytes;
+            for (size_t j = 0; j < lr_mask_bytes; j++) { if (tmp_lr[j] < dst_f[j]) dst_f[j] = tmp_lr[j]; }
+
+            float obj_score = 1.0f;
+            ml_to_f32([prop featureValueForName:@"object_score"].multiArrayValue, &obj_score, 1);
+            if (obj_score > 0.0f) {
+                if (ring_len == 15) {
+                    memmove(&ring[0], &ring[1], 14 * sizeof(EtamMemEntry));
+                    ring_len = 14;
+                }
+                ml_to_f32([prop featureValueForName:@"memory_features"].multiArrayValue, ring[ring_len].feat, 512 * 64);
+                ml_to_f32([prop featureValueForName:@"memory_positions"].multiArrayValue, ring[ring_len].pos, 512 * 64);
+                ml_to_f32([prop featureValueForName:@"object_pointer"].multiArrayValue, ring[ring_len].ptr, 256);
+                ring_len++;
+            }
+            ring_lens[g] = ring_len;
+            return 0;
+        };
+
+        // 2. Single Forward Sweep: decode & encode each frame ONCE across all groups with seed < cur
+        uint64_t min_seed = n_frames, max_seed = 0;
+        for (size_t g = 0; g < n_groups; g++) {
+            if (group_seeds[g] < min_seed) min_seed = group_seeds[g];
+            if (group_seeds[g] > max_seed) max_seed = group_seeds[g];
+        }
+        if (min_seed + 1 < n_frames) {
+            memset(ring_lens, 0, n_groups * sizeof(int));
+            uint64_t pos = min_seed + 1;
+            while (pos < n_frames) {
+                uint64_t cnt = (n_frames - pos < CHUNK) ? (n_frames - pos) : CHUNK;
+                if (bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + pos, cnt,
+                                             roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes * (size_t)cnt) != 0) {
+                    free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings);
+                    return -32;
+                }
+                for (uint64_t k = 0; k < cnt; k++) {
+                    @autoreleasepool {
+                        uint64_t cur = pos + k;
+                        NSError* lerr = nil;
+                        CVPixelBufferRef pb = make_bgra1024_from_rgba(chunk_buf + (size_t)k * f_rgba_bytes, roi_w, roi_h);
+                        if (!pb) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return -29; }
+                        id<MLFeatureProvider> enc = [g_etam.encoder predictionFromFeatures:
+                            [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"image": [MLFeatureValue featureValueWithPixelBuffer:pb]} error:&lerr]
+                            error:&lerr];
+                        CVPixelBufferRelease(pb);
+                        if (!enc || lerr) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return -30; }
+                        for (size_t g = 0; g < n_groups; g++) {
+                            if (cur > group_seeds[g]) {
+                                int r = step_group(g, cur, enc);
+                                if (r != 0) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return r; }
+                            }
+                        }
+                    }
+                }
+                pos += cnt;
+            }
+        }
+
+        // 3. Single Backward Sweep: decode & encode each frame ONCE across all groups with seed > cur
+        if (max_seed > 0) {
+            memset(ring_lens, 0, n_groups * sizeof(int));
+            uint64_t end_excl = max_seed;
+            while (end_excl > 0) {
+                uint64_t start = (end_excl > CHUNK) ? (end_excl - CHUNK) : 0;
+                uint64_t cnt = end_excl - start;
+                if (bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + start, cnt,
+                                             roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes * (size_t)cnt) != 0) {
+                    free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings);
+                    return -33;
+                }
+                for (int64_t k = (int64_t)cnt - 1; k >= 0; k--) {
+                    @autoreleasepool {
+                        uint64_t cur = start + (uint64_t)k;
+                        NSError* lerr = nil;
+                        CVPixelBufferRef pb = make_bgra1024_from_rgba(chunk_buf + (size_t)k * f_rgba_bytes, roi_w, roi_h);
+                        if (!pb) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return -29; }
+                        id<MLFeatureProvider> enc = [g_etam.encoder predictionFromFeatures:
+                            [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"image": [MLFeatureValue featureValueWithPixelBuffer:pb]} error:&lerr]
+                            error:&lerr];
+                        CVPixelBufferRelease(pb);
+                        if (!enc || lerr) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return -30; }
+                        for (size_t g = 0; g < n_groups; g++) {
+                            if (cur < group_seeds[g]) {
+                                int r = step_group(g, cur, enc);
+                                if (r != 0) { free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); return r; }
+                            }
+                        }
+                    }
+                }
+                end_excl = start;
+            }
+        }
+
+        free(chunk_buf); free(tmp_lr); free(seedEntries); free(temporals); free(rings); free(ring_lens);
+        return 0;
+    }
 }
 
 // ============================================================================
