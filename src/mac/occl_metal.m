@@ -1864,66 +1864,71 @@ int32_t bs_occl_refine_stream_frame(
 
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        NSUInteger hw = ((NSUInteger)tw + 1) / 2;
+        NSUInteger hh = ((NSUInteger)th + 1) / 2;
 
-        [enc setComputePipelineState:g_psoErode];
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
-        [enc setBuffer:ctx.bBlin  offset:0 atIndex:2];
-        [enc setBuffer:ctx.bFgPre offset:0 atIndex:3];
-        [enc setBuffer:ctx.bBand0 offset:0 atIndex:4];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        if (ctx.fgMode == 0) {
+            [enc setComputePipelineState:g_psoErode];
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
+            [enc setBuffer:ctx.bBlin  offset:0 atIndex:2];
+            [enc setBuffer:ctx.bFgPre offset:0 atIndex:3];
+            [enc setBuffer:ctx.bBand0 offset:0 atIndex:4];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        u.sigma = 12.0f; u.radius = 32; u.dir = 0;
-        [enc setComputePipelineState:g_psoGauss];
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc setBuffer:ctx.bFgPre offset:0 atIndex:1];
-        [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:2];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-        u.dir = 1;
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc setBuffer:ctx.bTmpF4  offset:0 atIndex:1];
-        [enc setBuffer:ctx.bFgNear offset:0 atIndex:2];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            u.sigma = 12.0f; u.radius = 32; u.dir = 0;
+            [enc setComputePipelineState:g_psoGauss];
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            [enc setBuffer:ctx.bFgPre offset:0 atIndex:1];
+            [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:2];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            u.dir = 1;
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            [enc setBuffer:ctx.bTmpF4  offset:0 atIndex:1];
+            [enc setBuffer:ctx.bFgNear offset:0 atIndex:2];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        u.sigma = 40.0f; u.radius = 72; u.dir = 0;
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc setBuffer:ctx.bFgPre offset:0 atIndex:1];
-        [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:2];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-        u.dir = 1;
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:1];
-        [enc setBuffer:ctx.bFgFar offset:0 atIndex:2];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            u.sigma = 40.0f; u.radius = 72; u.dir = 0;
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            [enc setBuffer:ctx.bFgPre offset:0 atIndex:1];
+            [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:2];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            u.dir = 1;
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:1];
+            [enc setBuffer:ctx.bFgFar offset:0 atIndex:2];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        // Asymmetric boundary dilation: +22px outward into sign (fast limbs), +8px inward into fg (protects scalp!)
-        u.radius = 22; u.radiusBg = 8; u.dir = 0;
-        [enc setComputePipelineState:g_psoDilate];
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc setBuffer:ctx.bBand0 offset:0 atIndex:1];
-        [enc setBuffer:ctx.bBand1 offset:0 atIndex:2];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-        u.dir = 1;
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc setBuffer:ctx.bBand1 offset:0 atIndex:1];
-        [enc setBuffer:ctx.bBand0 offset:0 atIndex:2];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            // Asymmetric boundary dilation: +22px outward into sign (fast limbs), +8px inward into fg (protects scalp!)
+            u.radius = 22; u.radiusBg = 8; u.dir = 0;
+            [enc setComputePipelineState:g_psoDilate];
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            [enc setBuffer:ctx.bBand0 offset:0 atIndex:1];
+            [enc setBuffer:ctx.bBand1 offset:0 atIndex:2];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            u.dir = 1;
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            [enc setBuffer:ctx.bBand1 offset:0 atIndex:1];
+            [enc setBuffer:ctx.bBand0 offset:0 atIndex:2];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        [enc setComputePipelineState:g_psoSolve];
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc setBuffer:ctx.bPlin   offset:0 atIndex:1];
-        [enc setBuffer:ctx.bBlin   offset:0 atIndex:2];
-        [enc setBuffer:ctx.bFgNear offset:0 atIndex:3];
-        [enc setBuffer:ctx.bFgFar  offset:0 atIndex:4];
-        [enc setBuffer:ctx.bBand0  offset:0 atIndex:5];
-        [enc setBuffer:ctx.bFlinW  offset:0 atIndex:6];
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            [enc setComputePipelineState:g_psoSolve];
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            [enc setBuffer:ctx.bPlin   offset:0 atIndex:1];
+            [enc setBuffer:ctx.bBlin   offset:0 atIndex:2];
+            [enc setBuffer:ctx.bFgNear offset:0 atIndex:3];
+            [enc setBuffer:ctx.bFgFar  offset:0 atIndex:4];
+            [enc setBuffer:ctx.bBand0  offset:0 atIndex:5];
+            [enc setBuffer:ctx.bFlinW  offset:0 atIndex:6];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        }
 
-        // Full-4K 2-pass perceptual RGB Guided Filter (reuses bTmpF4 for (a,b), updates bFlinW.w + packs bOutW)
+        // Full-4K 2-pass perceptual RGB Guided Filter (in fgMode reads wBase directly from bBlin, skipping 8 wasted passes!)
+        id<MTLBuffer> wInBuf = (ctx.fgMode != 0) ? ctx.bBlin : ctx.bFlinW;
         [enc setComputePipelineState:g_psoGuidedAB];
         [enc setBytes:&u length:sizeof(u) atIndex:0];
         [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
-        [enc setBuffer:ctx.bFlinW offset:0 atIndex:2];
+        [enc setBuffer:wInBuf     offset:0 atIndex:2];
         [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:3];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
@@ -1931,20 +1936,20 @@ int32_t bs_occl_refine_stream_frame(
         [enc setComputePipelineState:g_psoPolish];
         [enc setBytes:&u length:sizeof(u) atIndex:0];
         [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
-        [enc setBuffer:ctx.bFlinW offset:0 atIndex:2];
+        [enc setBuffer:wInBuf     offset:0 atIndex:2];
         [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:3];
         [enc setBuffer:ctx.bOutW  offset:0 atIndex:4];
         [enc setBuffer:ctx.bFgCnt offset:0 atIndex:5];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        NSUInteger hw = ((NSUInteger)tw + 1) / 2;
-        NSUInteger hh = ((NSUInteger)th + 1) / 2;
-        [enc setComputePipelineState:g_psoPackF];
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc setBuffer:ctx.bFlinW offset:0 atIndex:1];
-        [enc setBuffer:ctx.bOutF  offset:0 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake((hw + 15) / 16, (hh + 15) / 16, 1)
-            threadsPerThreadgroup:tg];
+        if (ctx.fgMode == 0) {
+            [enc setComputePipelineState:g_psoPackF];
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            [enc setBuffer:ctx.bFlinW offset:0 atIndex:1];
+            [enc setBuffer:ctx.bOutF  offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((hw + 15) / 16, (hh + 15) / 16, 1)
+                threadsPerThreadgroup:tg];
+        }
 
         [enc endEncoding];
         [cb commit];
@@ -1956,7 +1961,11 @@ int32_t bs_occl_refine_stream_frame(
         size_t fBytes = (size_t)hw * (size_t)hh * 3;
         if (wBytes + fBytes > out_planar_len) return -4;
         memcpy(out_planar, ctx.bOutW.contents, wBytes);
-        memcpy(out_planar + wBytes, ctx.bOutF.contents, fBytes);
+        if (ctx.fgMode != 0) {
+            memset(out_planar + wBytes, 0, fBytes);
+        } else {
+            memcpy(out_planar + wBytes, ctx.bOutF.contents, fBytes);
+        }
         return 1;
     }
 }
