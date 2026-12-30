@@ -329,7 +329,7 @@ static void record_sample_if_needed(
     }
 }
 
-static int32_t run_edgetam_streaming_core(
+int32_t bs_occl_stream_edgetam(
     const uint8_t* path_ptr, size_t path_len,
     double fps,
     uint64_t from_frame,
@@ -338,7 +338,6 @@ static int32_t run_edgetam_streaming_core(
     const uint8_t* models_dir_ptr, size_t models_dir_len,
     uint64_t seed_idx,
     const float* seed_quad, size_t seed_quad_len,
-    const float* fg_pts, const int32_t* fg_labels, size_t n_fg_pts,
     int32_t mask_w, int32_t mask_h,
     const uint64_t* sample_indices, size_t n_samples,
     uint8_t* out_lowres_masks, size_t out_lowres_len,
@@ -346,9 +345,8 @@ static int32_t run_edgetam_streaming_core(
     uint8_t* out_clean_masks, size_t out_clean_masks_len)
 {
     @autoreleasepool {
-        bool fg_mode = (fg_pts != NULL && fg_labels != NULL && n_fg_pts > 0);
         if (!path_ptr || !models_dir_ptr || !out_lowres_masks) return -1;
-        if (!fg_mode && (!seed_quad || seed_quad_len < 8 || !out_clean_rgba || !out_clean_masks)) return -1;
+        if (!seed_quad || seed_quad_len < 8 || !out_clean_rgba || !out_clean_masks) return -1;
         if (seed_idx >= n_frames || n_frames == 0 || mask_w <= 0 || mask_h <= 0) return -2;
         size_t f_rgba_bytes = (size_t)roi_w * (size_t)roi_h * 4;
         size_t f_mask_bytes = (size_t)roi_w * (size_t)roi_h;
@@ -369,58 +367,37 @@ static int32_t run_edgetam_streaming_core(
         float sx = 1024.0f / (float)roi_w;
         float sy = 1024.0f / (float)roi_h;
 
-        MLMultiArray* ptCoords = nil;
-        MLMultiArray* ptLabels = nil;
         MLMultiArray* maskIn = make_zero_fp16(@[@1, @1, @1024, @1024], &err);
+        float cx = 0.25f * (seed_quad[0] + seed_quad[2] + seed_quad[4] + seed_quad[6]);
+        float cy = 0.25f * (seed_quad[1] + seed_quad[3] + seed_quad[5] + seed_quad[7]);
+        MLMultiArray* ptCoords = [[MLMultiArray alloc] initWithShape:@[@1, @9, @2] dataType:MLMultiArrayDataTypeFloat16 error:&err];
+        MLMultiArray* ptLabels = [[MLMultiArray alloc] initWithShape:@[@1, @9] dataType:MLMultiArrayDataTypeInt32 error:&err];
+        _Float16* pPtr = (_Float16*)ptCoords.dataPointer;
+        int32_t* lPtr = (int32_t*)ptLabels.dataPointer;
 
-        if (fg_mode) {
-            ptCoords = [[MLMultiArray alloc] initWithShape:@[@1, @(n_fg_pts), @2] dataType:MLMultiArrayDataTypeFloat16 error:&err];
-            ptLabels = [[MLMultiArray alloc] initWithShape:@[@1, @(n_fg_pts)] dataType:MLMultiArrayDataTypeInt32 error:&err];
-            _Float16* pPtr = (_Float16*)ptCoords.dataPointer;
-            int32_t* lPtr = (int32_t*)ptLabels.dataPointer;
-            for (size_t k = 0; k < n_fg_pts; k++) {
-                float px = fg_pts[k * 2 + 0];
-                float py = fg_pts[k * 2 + 1];
-                if (px < 1.0f) px = 1.0f;
-                if (px > (float)(roi_w - 2)) px = (float)(roi_w - 2);
-                if (py < 1.0f) py = 1.0f;
-                if (py > (float)(roi_h - 2)) py = (float)(roi_h - 2);
-                pPtr[k * 2 + 0] = (_Float16)(px * sx);
-                pPtr[k * 2 + 1] = (_Float16)(py * sy);
-                lPtr[k] = fg_labels[k];
-            }
-        } else {
-            float cx = 0.25f * (seed_quad[0] + seed_quad[2] + seed_quad[4] + seed_quad[6]);
-            float cy = 0.25f * (seed_quad[1] + seed_quad[3] + seed_quad[5] + seed_quad[7]);
-            ptCoords = [[MLMultiArray alloc] initWithShape:@[@1, @9, @2] dataType:MLMultiArrayDataTypeFloat16 error:&err];
-            ptLabels = [[MLMultiArray alloc] initWithShape:@[@1, @9] dataType:MLMultiArrayDataTypeInt32 error:&err];
-            _Float16* pPtr = (_Float16*)ptCoords.dataPointer;
-            int32_t* lPtr = (int32_t*)ptLabels.dataPointer;
-
-            pPtr[0] = (_Float16)(cx * sx); pPtr[1] = (_Float16)(cy * sy); lPtr[0] = 1;
-            for (int k = 0; k < 4; k++) {
-                float px = cx + 0.55f * (seed_quad[k * 2 + 0] - cx);
-                float py = cy + 0.55f * (seed_quad[k * 2 + 1] - cy);
-                pPtr[(1 + k) * 2 + 0] = (_Float16)(px * sx);
-                pPtr[(1 + k) * 2 + 1] = (_Float16)(py * sy);
-                lPtr[1 + k] = 1;
-            }
-            for (int k = 0; k < 4; k++) {
-                int nk = (k + 1) & 3;
-                float mx = 0.5f * (seed_quad[k * 2 + 0] + seed_quad[nk * 2 + 0]);
-                float my = 0.5f * (seed_quad[k * 2 + 1] + seed_quad[nk * 2 + 1]);
-                float ox = mx + 0.25f * (mx - cx);
-                float oy = my + 0.25f * (my - cy);
-                if (ox < 2.0f) ox = 2.0f;
-                if (ox > (float)(roi_w - 3)) ox = (float)(roi_w - 3);
-                if (oy < 2.0f) oy = 2.0f;
-                if (oy > (float)(roi_h - 3)) oy = (float)(roi_h - 3);
-                pPtr[(5 + k) * 2 + 0] = (_Float16)(ox * sx);
-                pPtr[(5 + k) * 2 + 1] = (_Float16)(oy * sy);
-                lPtr[5 + k] = 0;
-            }
-            rasterize_quad_mask_1024(seed_quad, roi_w, roi_h, (_Float16*)maskIn.dataPointer);
+        pPtr[0] = (_Float16)(cx * sx); pPtr[1] = (_Float16)(cy * sy); lPtr[0] = 1;
+        for (int k = 0; k < 4; k++) {
+            float px = cx + 0.55f * (seed_quad[k * 2 + 0] - cx);
+            float py = cy + 0.55f * (seed_quad[k * 2 + 1] - cy);
+            pPtr[(1 + k) * 2 + 0] = (_Float16)(px * sx);
+            pPtr[(1 + k) * 2 + 1] = (_Float16)(py * sy);
+            lPtr[1 + k] = 1;
         }
+        for (int k = 0; k < 4; k++) {
+            int nk = (k + 1) & 3;
+            float mx = 0.5f * (seed_quad[k * 2 + 0] + seed_quad[nk * 2 + 0]);
+            float my = 0.5f * (seed_quad[k * 2 + 1] + seed_quad[nk * 2 + 1]);
+            float ox = mx + 0.25f * (mx - cx);
+            float oy = my + 0.25f * (my - cy);
+            if (ox < 2.0f) ox = 2.0f;
+            if (ox > (float)(roi_w - 3)) ox = (float)(roi_w - 3);
+            if (oy < 2.0f) oy = 2.0f;
+            if (oy > (float)(roi_h - 3)) oy = (float)(roi_h - 3);
+            pPtr[(5 + k) * 2 + 0] = (_Float16)(ox * sx);
+            pPtr[(5 + k) * 2 + 1] = (_Float16)(oy * sy);
+            lPtr[5 + k] = 0;
+        }
+        rasterize_quad_mask_1024(seed_quad, roi_w, roi_h, (_Float16*)maskIn.dataPointer);
 
         if (bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + seed_idx, 1,
                                      roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes) != 0) {
@@ -435,22 +412,20 @@ static int32_t run_edgetam_streaming_core(
         CVPixelBufferRelease(pbSeed);
         if (!encSeed || err) { free(chunk_buf); return -21; }
 
-        NSMutableDictionary* initDict = [@{
+        NSDictionary* initDict = @{
             @"initial_vision_features": [encSeed featureValueForName:@"initial_vision_features"],
             @"high_res_feature_0": [encSeed featureValueForName:@"high_res_feature_0"],
             @"high_res_feature_1": [encSeed featureValueForName:@"high_res_feature_1"],
             @"point_coords": [MLFeatureValue featureValueWithMultiArray:ptCoords],
             @"point_labels": [MLFeatureValue featureValueWithMultiArray:ptLabels],
-        } mutableCopy];
-        if (!fg_mode) {
-            initDict[@"mask_input"] = [MLFeatureValue featureValueWithMultiArray:maskIn];
-        }
+            @"mask_input": [MLFeatureValue featureValueWithMultiArray:maskIn],
+        };
         id<MLFeatureProvider> initOut = [g_etam.initializer predictionFromFeatures:
             [[MLDictionaryFeatureProvider alloc] initWithDictionary:initDict error:&err] error:&err];
         if (!initOut || err) { free(chunk_buf); return -22; }
 
         MLMultiArray* seedMask = [initOut featureValueForName:@"high_res_mask"].multiArrayValue;
-        resize_mask_1024_to_roi_opt(seedMask, out_lowres_masks + (size_t)seed_idx * lr_mask_bytes, mask_w, mask_h, fg_mode);
+        resize_mask_1024_to_roi_opt(seedMask, out_lowres_masks + (size_t)seed_idx * lr_mask_bytes, mask_w, mask_h, false);
         if (n_samples > 0) {
             record_sample_if_needed(seed_idx, sample_indices, n_samples, chunk_buf, seedMask,
                                     roi_w, roi_h, out_clean_rgba, out_clean_masks);
@@ -536,7 +511,7 @@ static int32_t run_edgetam_streaming_core(
                 if (!prop || lerr) return -31;
 
                 MLMultiArray* hiMask = [prop featureValueForName:@"high_res_mask"].multiArrayValue;
-                resize_mask_1024_to_roi_opt(hiMask, out_lowres_masks + (size_t)cur * lr_mask_bytes, mask_w, mask_h, fg_mode);
+                resize_mask_1024_to_roi_opt(hiMask, out_lowres_masks + (size_t)cur * lr_mask_bytes, mask_w, mask_h, false);
                 if (n_samples > 0) {
                     record_sample_if_needed(cur, sample_indices, n_samples, rgba, hiMask,
                                             roi_w, roi_h, out_clean_rgba, out_clean_masks);
@@ -600,30 +575,6 @@ static int32_t run_edgetam_streaming_core(
         free(ring);
         return 0;
     }
-}
-
-int32_t bs_occl_stream_edgetam(
-    const uint8_t* path_ptr, size_t path_len,
-    double fps,
-    uint64_t from_frame,
-    uint64_t n_frames,
-    int32_t roi_x, int32_t roi_y, int32_t roi_w, int32_t roi_h,
-    const uint8_t* models_dir_ptr, size_t models_dir_len,
-    uint64_t seed_idx,
-    const float* seed_quad, size_t seed_quad_len,
-    int32_t mask_w, int32_t mask_h,
-    const uint64_t* sample_indices, size_t n_samples,
-    uint8_t* out_lowres_masks, size_t out_lowres_len,
-    uint8_t* out_clean_rgba, size_t out_clean_rgba_len,
-    uint8_t* out_clean_masks, size_t out_clean_masks_len)
-{
-    return run_edgetam_streaming_core(
-        path_ptr, path_len, fps, from_frame, n_frames,
-        roi_x, roi_y, roi_w, roi_h, models_dir_ptr, models_dir_len,
-        seed_idx, seed_quad, seed_quad_len, NULL, NULL, 0,
-        mask_w, mask_h, sample_indices, n_samples,
-        out_lowres_masks, out_lowres_len, out_clean_rgba, out_clean_rgba_len,
-        out_clean_masks, out_clean_masks_len);
 }
 
 // Single-pass shared-encoder multi-object foreground tracker: decodes video & runs
@@ -1482,10 +1433,8 @@ static const char* kOcclMetalSource =
 "        float4 meanAB = sumAB / count;\n"
 "        float3 Ic = lin3_to_bt709(pLin[idx].xyz);\n"
 "        Wout = clamp(dot(meanAB.xyz, Ic) + meanAB.w, 0.0f, 1.0f);\n"
-"        // Tight contrast snap eliminates faint halo tails outside real 4K silhouettes\n"
-"        Wout = (u.fgMode != 0)\n"
-"            ? clamp((Wout - 0.14f) / 0.72f, 0.0f, 1.0f)\n"
-"            : clamp((Wout - 0.08f) / 0.84f, 0.0f, 1.0f);\n"
+"        // Gentle 3% tail clamp: keeps flat fg=0 / bg=1 and crisp static edges while preserving natural motion blur!\n"
+"        Wout = clamp((Wout - 0.03f) / 0.94f, 0.0f, 1.0f);\n"
 "    }\n"
 "    flinW[idx].w = Wout;\n"
 "    outW[idx] = uchar(clamp(Wout * 255.0f + 0.5f, 0.0f, 255.0f));\n"
