@@ -1348,55 +1348,146 @@ static const char* kOcclMetalSource =
 "    outFlinW[idx] = float4(F_pure, clamp(W_est, 0.0f, 1.0f));\n"
 "}\n"
 "\n"
-"kernel void k_polish_and_pack_w(\n"
+"inline float3 lin3_to_bt709(float3 c) {\n"
+"    return float3(lin_to_bt709(c.x), lin_to_bt709(c.y), lin_to_bt709(c.z));\n"
+"}\n"
+"\n"
+"// Pass 1 of Full-4K 3-Channel Perceptual BT.709 RGB Guided Filter (He et al.):\n"
+"// Snaps coarse EdgeTAM masks & clean-plate mattes onto exact subpixel 4K foreground edges\n"
+"// (tree bark, fast motion-blurred scalps, fruit, metal poles, foliage) in perceptual colour space.\n"
+"kernel void k_guided_ab(\n"
 "    constant TileUniform& u                [[buffer(0)]],\n"
 "    const device float4* pLin              [[buffer(1)]],\n"
 "    const device float4* flinW             [[buffer(2)]],\n"
-"    device uchar* outW                     [[buffer(3)]],\n"
-"    device atomic_uint* postFgCounter      [[buffer(4)]],\n"
+"    device float4* outAB                   [[buffer(3)]],\n"
 "    uint2 gid                              [[thread_position_in_grid]])\n"
 "{\n"
 "    if (int(gid.x) >= u.tw || int(gid.y) >= u.th) return;\n"
 "    int x = int(gid.x), y = int(gid.y);\n"
 "    size_t idx = size_t(y) * size_t(u.tw) + size_t(x);\n"
-"    float3 Pc = pLin[idx].xyz;\n"
-"    float inQuad = pLin[idx].w;\n"
 "    float Wc = flinW[idx].w;\n"
+"    const int R = (u.fgMode != 0) ? 5 : 6;\n"
 "\n"
-"    if (Wc <= 0.005f || Wc >= 0.995f) {\n"
-"        float mn = Wc, mx = Wc;\n"
-"        for (int dy = -1; dy <= 1; dy++) {\n"
-"            int yy = clamp(y + dy, 0, u.th - 1);\n"
-"            for (int dx = -1; dx <= 1; dx++) {\n"
-"                int xx = clamp(x + dx, 0, u.tw - 1);\n"
-"                float wn = flinW[size_t(yy) * size_t(u.tw) + size_t(xx)].w;\n"
-"                mn = min(mn, wn); mx = max(mx, wn);\n"
+"    // Fast early-out for flat solid foreground or flat clear background interiors (>85% of tile)\n"
+"    float mn = Wc, mx = Wc;\n"
+"    const int probes[8][2] = {{R,0},{-R,0},{0,R},{0,-R},{R,R},{-R,R},{R,-R},{-R,-R}};\n"
+"    for (int i = 0; i < 8; i++) {\n"
+"        int xx = clamp(x + probes[i][0], 0, u.tw - 1);\n"
+"        int yy = clamp(y + probes[i][1], 0, u.th - 1);\n"
+"        float wn = flinW[size_t(yy) * size_t(u.tw) + size_t(xx)].w;\n"
+"        mn = min(mn, wn); mx = max(mx, wn);\n"
+"    }\n"
+"    if (mx - mn < 0.015f) {\n"
+"        outAB[idx] = float4(0.0f, 0.0f, 0.0f, Wc);\n"
+"        return;\n"
+"    }\n"
+"\n"
+"    float3 sumI = float3(0.0f);\n"
+"    float sumP = 0.0f;\n"
+"    float3 sumIP = float3(0.0f);\n"
+"    float sRR = 0.0f, sRG = 0.0f, sRB = 0.0f, sGG = 0.0f, sGB = 0.0f, sBB = 0.0f;\n"
+"    float count = 0.0f;\n"
+"    for (int dy = -R; dy <= R; dy++) {\n"
+"        int yy = clamp(y + dy, 0, u.th - 1);\n"
+"        size_t row = size_t(yy) * size_t(u.tw);\n"
+"        for (int dx = -R; dx <= R; dx++) {\n"
+"            int xx = clamp(x + dx, 0, u.tw - 1);\n"
+"            size_t ni = row + size_t(xx);\n"
+"            float3 I = lin3_to_bt709(pLin[ni].xyz);\n"
+"            float P = flinW[ni].w;\n"
+"            sumI += I;\n"
+"            sumP += P;\n"
+"            sumIP += I * P;\n"
+"            sRR += I.x * I.x; sRG += I.x * I.y; sRB += I.x * I.z;\n"
+"            sGG += I.y * I.y; sGB += I.y * I.z; sBB += I.z * I.z;\n"
+"            count += 1.0f;\n"
+"        }\n"
+"    }\n"
+"    float invN = 1.0f / count;\n"
+"    float3 muI = sumI * invN;\n"
+"    float muP = sumP * invN;\n"
+"    float3 covIP = sumIP * invN - muI * muP;\n"
+"\n"
+"    const float eps = (u.fgMode != 0) ? 0.0004f : 0.0008f;\n"
+"    float c00 = sRR * invN - muI.x * muI.x + eps;\n"
+"    float c01 = sRG * invN - muI.x * muI.y;\n"
+"    float c02 = sRB * invN - muI.x * muI.z;\n"
+"    float c11 = sGG * invN - muI.y * muI.y + eps;\n"
+"    float c12 = sGB * invN - muI.y * muI.z;\n"
+"    float c22 = sBB * invN - muI.z * muI.z + eps;\n"
+"\n"
+"    // Closed-form 3x3 symmetric SPD inverse via cofactors\n"
+"    float m00 = c11 * c22 - c12 * c12;\n"
+"    float m01 = c02 * c12 - c01 * c22;\n"
+"    float m02 = c01 * c12 - c02 * c11;\n"
+"    float m11 = c00 * c22 - c02 * c02;\n"
+"    float m12 = c01 * c02 - c00 * c12;\n"
+"    float m22 = c00 * c11 - c01 * c01;\n"
+"    float det = c00 * m00 + c01 * m01 + c02 * m02;\n"
+"    float3 a = float3(0.0f);\n"
+"    if (det > 1e-10f) {\n"
+"        float invD = 1.0f / det;\n"
+"        a.x = (m00 * covIP.x + m01 * covIP.y + m02 * covIP.z) * invD;\n"
+"        a.y = (m01 * covIP.x + m11 * covIP.y + m12 * covIP.z) * invD;\n"
+"        a.z = (m02 * covIP.x + m12 * covIP.y + m22 * covIP.z) * invD;\n"
+"    }\n"
+"    float b = muP - dot(a, muI);\n"
+"    outAB[idx] = float4(a, b);\n"
+"}\n"
+"\n"
+"// Pass 2 of Guided Filter: average (a, b) locally, apply to exact 4K pixel I_c, update flinW.w & pack W.\n"
+"kernel void k_polish_and_pack_w(\n"
+"    constant TileUniform& u                [[buffer(0)]],\n"
+"    const device float4* pLin              [[buffer(1)]],\n"
+"    device float4* flinW                   [[buffer(2)]],\n"
+"    const device float4* guidedAB          [[buffer(3)]],\n"
+"    device uchar* outW                     [[buffer(4)]],\n"
+"    device atomic_uint* postFgCounter      [[buffer(5)]],\n"
+"    uint2 gid                              [[thread_position_in_grid]])\n"
+"{\n"
+"    if (int(gid.x) >= u.tw || int(gid.y) >= u.th) return;\n"
+"    int x = int(gid.x), y = int(gid.y);\n"
+"    size_t idx = size_t(y) * size_t(u.tw) + size_t(x);\n"
+"    float inQuad = pLin[idx].w;\n"
+"    float4 abC = guidedAB[idx];\n"
+"\n"
+"    const int R = (u.fgMode != 0) ? 3 : 4;\n"
+"    bool flat = (fabs(abC.x) + fabs(abC.y) + fabs(abC.z) < 1e-5f);\n"
+"    if (flat) {\n"
+"        const int probes[4][2] = {{R,0},{-R,0},{0,R},{0,-R}};\n"
+"        for (int i = 0; i < 4; i++) {\n"
+"            int xx = clamp(x + probes[i][0], 0, u.tw - 1);\n"
+"            int yy = clamp(y + probes[i][1], 0, u.th - 1);\n"
+"            float4 abN = guidedAB[size_t(yy) * size_t(u.tw) + size_t(xx)];\n"
+"            if (fabs(abN.x) + fabs(abN.y) + fabs(abN.z) > 1e-5f || fabs(abN.w - abC.w) > 0.015f) {\n"
+"                flat = false; break;\n"
 "            }\n"
 "        }\n"
-"        if (mx - mn < 0.02f) {\n"
-"            outW[idx] = uchar(clamp(Wc * 255.0f + 0.5f, 0.0f, 255.0f));\n"
-"            if (inQuad > 0.5f && Wc < 0.50f) atomic_fetch_add_explicit(postFgCounter, 1u, memory_order_relaxed);\n"
-"            return;\n"
-"        }\n"
 "    }\n"
-"\n"
-"    float wSum = 0.0f, kSum = 0.0f;\n"
-"    for (int dy = -2; dy <= 2; dy++) {\n"
-"        int yy = clamp(y + dy, 0, u.th - 1);\n"
-"        for (int dx = -2; dx <= 2; dx++) {\n"
-"            int xx = clamp(x + dx, 0, u.tw - 1);\n"
-"            size_t ni = size_t(yy) * size_t(u.tw) + size_t(xx);\n"
-"            float3 Pn = pLin[ni].xyz;\n"
-"            float Wn = flinW[ni].w;\n"
-"            float sp = exp(-float(dx * dx + dy * dy) / (2.0f * 1.4f * 1.4f));\n"
-"            float3 dc = Pn - Pc;\n"
-"            float rg = exp(-dot(dc, dc) / (2.0f * 0.035f * 0.035f));\n"
-"            float k = sp * rg;\n"
-"            wSum += k * Wn;\n"
-"            kSum += k;\n"
+"    float Wout;\n"
+"    if (flat) {\n"
+"        Wout = clamp(abC.w, 0.0f, 1.0f);\n"
+"    } else {\n"
+"        float4 sumAB = float4(0.0f);\n"
+"        float count = 0.0f;\n"
+"        for (int dy = -R; dy <= R; dy++) {\n"
+"            int yy = clamp(y + dy, 0, u.th - 1);\n"
+"            size_t row = size_t(yy) * size_t(u.tw);\n"
+"            for (int dx = -R; dx <= R; dx++) {\n"
+"                int xx = clamp(x + dx, 0, u.tw - 1);\n"
+"                sumAB += guidedAB[row + size_t(xx)];\n"
+"                count += 1.0f;\n"
+"            }\n"
 "        }\n"
+"        float4 meanAB = sumAB / count;\n"
+"        float3 Ic = lin3_to_bt709(pLin[idx].xyz);\n"
+"        Wout = clamp(dot(meanAB.xyz, Ic) + meanAB.w, 0.0f, 1.0f);\n"
+"        // Tight contrast snap eliminates faint halo tails outside real 4K silhouettes\n"
+"        Wout = (u.fgMode != 0)\n"
+"            ? clamp((Wout - 0.14f) / 0.72f, 0.0f, 1.0f)\n"
+"            : clamp((Wout - 0.08f) / 0.84f, 0.0f, 1.0f);\n"
 "    }\n"
-"    float Wout = clamp(wSum / max(kSum, 1e-6f), 0.0f, 1.0f);\n"
+"    flinW[idx].w = Wout;\n"
 "    outW[idx] = uchar(clamp(Wout * 255.0f + 0.5f, 0.0f, 255.0f));\n"
 "    if (inQuad > 0.5f && Wout < 0.50f) atomic_fetch_add_explicit(postFgCounter, 1u, memory_order_relaxed);\n"
 "}\n"
@@ -1415,6 +1506,15 @@ static const char* kOcclMetalSource =
 "    int x1 = min(x0 + 1, u.tw - 1);\n"
 "    int y1 = min(y0 + 1, u.th - 1);\n"
 "\n"
+"    size_t off = (size_t(gid.y) * size_t(hw) + size_t(gid.x)) * 3;\n"
+"    // In fgMode, foreground objects have crisp/optical edges where the real camera pixel IS clean foreground;\n"
+"    // emitting Gaussian-extrapolated F_local paints coloured fog onto any soft mask tail. Keep F_local zero!\n"
+"    if (u.fgMode != 0) {\n"
+"        outFhalf[off + 0] = 0;\n"
+"        outFhalf[off + 1] = 0;\n"
+"        outFhalf[off + 2] = 0;\n"
+"        return;\n"
+"    }\n"
 "    // Zero unused F_local outside the active soft-edge band (+4px margin for bilinear sampling!)\n"
 "    // Compositor only uses F_local when 0 < W < 1; zeroing flat interiors boosts LZ4 compression >10x!\n"
 "    bool nearEdge = false;\n"
@@ -1423,10 +1523,9 @@ static const char* kOcclMetalSource =
 "    for (int yy = sy0; yy <= sy1 && !nearEdge; yy += 2) {\n"
 "        for (int xx = sx0; xx <= sx1; xx += 2) {\n"
 "            float wv = flinW[size_t(yy) * size_t(u.tw) + size_t(xx)].w;\n"
-"            if (wv > 0.008f && wv < 0.992f) { nearEdge = true; break; }\n"
+"            if (wv > 0.08f && wv < 0.92f) { nearEdge = true; break; }\n"
 "        }\n"
 "    }\n"
-"    size_t off = (size_t(gid.y) * size_t(hw) + size_t(gid.x)) * 3;\n"
 "    if (!nearEdge) {\n"
 "        outFhalf[off + 0] = 0;\n"
 "        outFhalf[off + 1] = 0;\n"
@@ -1481,6 +1580,7 @@ static id<MTLComputePipelineState> g_psoErode = nil;
 static id<MTLComputePipelineState> g_psoGauss = nil;
 static id<MTLComputePipelineState> g_psoDilate = nil;
 static id<MTLComputePipelineState> g_psoSolve = nil;
+static id<MTLComputePipelineState> g_psoGuidedAB = nil;
 static id<MTLComputePipelineState> g_psoPolish = nil;
 static id<MTLComputePipelineState> g_psoPackF = nil;
 
@@ -1499,15 +1599,16 @@ static int ensure_metal_init(void) {
         fprintf(stderr, "occl_metal compile error: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
         return -41;
     }
-    g_psoClean  = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_build_clean_plate"] error:&err];
-    g_psoPrep   = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_prep_tile"] error:&err];
-    g_psoErode  = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_erode_fg_core"] error:&err];
-    g_psoGauss  = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_gauss_sep_f4"] error:&err];
-    g_psoDilate = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_dilate_sep_f2"] error:&err];
-    g_psoSolve  = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_solve_w_and_f"] error:&err];
-    g_psoPolish = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_polish_and_pack_w"] error:&err];
-    g_psoPackF  = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_pack_half_f"] error:&err];
-    if (!g_psoClean || !g_psoPrep || !g_psoErode || !g_psoGauss || !g_psoDilate || !g_psoSolve || !g_psoPolish || !g_psoPackF) {
+    g_psoClean    = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_build_clean_plate"] error:&err];
+    g_psoPrep     = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_prep_tile"] error:&err];
+    g_psoErode    = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_erode_fg_core"] error:&err];
+    g_psoGauss    = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_gauss_sep_f4"] error:&err];
+    g_psoDilate   = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_dilate_sep_f2"] error:&err];
+    g_psoSolve    = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_solve_w_and_f"] error:&err];
+    g_psoGuidedAB = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_guided_ab"] error:&err];
+    g_psoPolish   = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_polish_and_pack_w"] error:&err];
+    g_psoPackF    = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_pack_half_f"] error:&err];
+    if (!g_psoClean || !g_psoPrep || !g_psoErode || !g_psoGauss || !g_psoDilate || !g_psoSolve || !g_psoGuidedAB || !g_psoPolish || !g_psoPackF) {
         return -42;
     }
     return 0;
@@ -1818,13 +1919,22 @@ int32_t bs_occl_refine_stream_frame(
         [enc setBuffer:ctx.bFlinW  offset:0 atIndex:6];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
+        // Full-4K 2-pass perceptual RGB Guided Filter (reuses bTmpF4 for (a,b), updates bFlinW.w + packs bOutW)
+        [enc setComputePipelineState:g_psoGuidedAB];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
+        [enc setBuffer:ctx.bFlinW offset:0 atIndex:2];
+        [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:3];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
         *(uint32_t*)ctx.bFgCnt.contents = 0u;
         [enc setComputePipelineState:g_psoPolish];
         [enc setBytes:&u length:sizeof(u) atIndex:0];
         [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
         [enc setBuffer:ctx.bFlinW offset:0 atIndex:2];
-        [enc setBuffer:ctx.bOutW  offset:0 atIndex:3];
-        [enc setBuffer:ctx.bFgCnt offset:0 atIndex:4];
+        [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:3];
+        [enc setBuffer:ctx.bOutW  offset:0 atIndex:4];
+        [enc setBuffer:ctx.bFgCnt offset:0 atIndex:5];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
         NSUInteger hw = ((NSUInteger)tw + 1) / 2;

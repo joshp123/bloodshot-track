@@ -152,6 +152,7 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
     let fps = tel.fps()
 
     let quads: Vec<Quad> = []
+    let track_valid: Vec<bool> = []
     let from_f: u64 = 0
     let default_seed_i: u64 = 0
 
@@ -173,7 +174,17 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         }
         let anc = scene.anchors[ai]
         from_f = scene.shot.clock.first_frame
-        for q in anc.derived_quads {
+        // Mark unbounded extrapolated low-NCC head/tail frames invalid while keeping interior occlusion bridges valid.
+        let first_meas = anc.derived_quads.len()
+        let last_meas = 0u64
+        for idx in 0..anc.status.len() {
+            if anc.status[idx] == "measured" || anc.status[idx] == "blended" {
+                if idx < first_meas { first_meas = idx }
+                if idx > last_meas { last_meas = idx }
+            }
+        }
+        for idx in 0..anc.derived_quads.len() {
+            let q = anc.derived_quads[idx]
             if q.len() < 8 { fail problem("anchor '${anc.id}' quad has < 8 floats") }
             quads.push(Quad {
                 c: [
@@ -181,6 +192,10 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
                     Vec2 { x: q[4], y: q[5] }, Vec2 { x: q[6], y: q[7] },
                 ]
             })
+            let is_extrap = first_meas <= last_meas && (idx < first_meas || idx > last_meas)
+            let low_ncc = idx < anc.ncc.len() && anc.ncc[idx] < 0.25
+            let interp = idx < anc.status.len() && anc.status[idx] == "interpolated"
+            track_valid.push(!(is_extrap && interp && low_ncc))
         }
         default_seed_i = if anc.ref_frame >= from_f && anc.ref_frame < from_f + quads.len() {
             anc.ref_frame - from_f
@@ -197,6 +212,7 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         let txt = std.text.from_utf8(raw) catch { _ => fail problem("$csv_path is not valid UTF-8") }
         from_f = f0
         quads = parse_quads_csv_window(txt, a.csv_offset, f1 - f0 + 1)?
+        for _ in 0..quads.len() { track_valid.push(true) }
         default_seed_i = quads.len() - 1
     } else {
         fail problem("provide --scene <track-scene.json> or --quads-csv <corners.csv>")
@@ -318,7 +334,7 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
             let tw  = tile_boxes[i * 4 + 2]
             let th  = tile_boxes[i * 4 + 3]
             comp_frames.push(BsocCompressedFrame {
-                valid: tw > 0i32 && th > 0i32
+                valid: track_valid[i] && tw > 0i32 && th > 0i32
                 h_inv: h_inv_uhd[i]
                 rx: rx0 + tx0
                 ry: ry0 + ty0
@@ -524,7 +540,7 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
             []
         }
         comp_frames.push(BsocCompressedFrame {
-            valid: tw > 0i32 && th > 0i32
+            valid: track_valid[i] && tw > 0i32 && th > 0i32
             h_inv: h_inv_uhd[i]
             rx: rx0 + tx0
             ry: ry0 + ty0
