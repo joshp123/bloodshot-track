@@ -510,14 +510,14 @@ pub fn solve_6dof_plane_ba(
         let qc = [Vec2 { x: 0.0, y: 0.0 }; 4]
         for k in 0..4u64 {
             let pw = rays_c[k].minus(c_frames[i].scaled(w_c[k]))
-            let pc = rt.apply(pw)
+            let pc0 = rt.apply(pw)
+            let pc = pc0
             if rs_s > 1.0e-6 {
-                let y_est = (fx * pc.y / pc.z.max(0.05) + cy).clamp(0.0, img_hf)
+                let y_est = (fx * pc0.y / pc0.z.max(0.05) + cy).clamp(0.0, img_hf)
                 for _ in 0..2u64 {
                     let rf = (y_est / img_hf) - 0.5
-                    let p_rs = pc.minus(omega[i].scaled(rs_s * rf).cross(pc))
-                    y_est = (fx * p_rs.y / p_rs.z.max(0.05) + cy).clamp(0.0, img_hf)
-                    pc = p_rs
+                    pc = pc0.minus(omega[i].scaled(rs_s * rf).cross(pc0))
+                    y_est = (fx * pc.y / pc.z.max(0.05) + cy).clamp(0.0, img_hf)
                 }
             }
             let z = pc.z.max(0.05)

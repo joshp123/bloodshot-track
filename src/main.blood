@@ -145,14 +145,14 @@ pub struct OccludeArgs {
     pub id: Option<str> = .None
     /// Optional path to raw 8-column corner CSV (`x0,y0,x1,y1,x2,y2,x3,y3` per row).
     pub quads_csv: Option<str> = .None
-    /// First source frame index (required with `--quads-csv`).
+    /// First source frame index (required with `--quads-csv`; optional sub-window clamp with `--scene`).
     pub from_frame: Option<u64> = .None
-    /// Last source frame index inclusive (required with `--quads-csv`).
+    /// Last source frame index inclusive (required with `--quads-csv`; optional sub-window clamp with `--scene`).
     pub to_frame: Option<u64> = .None
     /// Row offset into `--quads-csv` corresponding to `--from-frame` (default 0).
     pub csv_offset: u64 = 0
-    /// Directory containing compiled CoreML EdgeTAM v1.2 `.mlmodelc` models.
-    pub models_dir: str
+    /// Directory containing compiled CoreML EdgeTAM v1.2 `.mlmodelc` models (defaults to `$BLOODSHOT_TRACK_MODELS_DIR`).
+    pub models_dir: Option<str> = .None
     /// Optional explicit seed source frame index inside the window (default: anchor `ref_frame` or last frame).
     pub seed_frame: Option<u64> = .None
     /// Optional comma-separated inclusive source-frame spans with foreground crossings (`start:end,...`).
@@ -161,6 +161,8 @@ pub struct OccludeArgs {
     /// Optional foreground-object seed groups in source pixels at `--seed-frame` (`x1,y1,x2,y2[/nx1,ny1];...`).
     /// Tracks each foreground object directly (carts, poles, hanging lanterns) and composes min-visibility.
     pub fg_objects: Option<str> = .None
+    /// Optional canonical UV matte correction PNG (`[@start:end:]path.png`): green (G>200,R<80,B<80) forces foreground (W=0), red (R>200,G<80,B<80) forces background (W=255).
+    pub matte_edit: Option<str> = .None
     /// Emit a geometry-only zero-byte clear `.bsoc` v2 cache (for verified crossing-free signs).
     pub clear: bool = false
     /// Optional context margin in pixels around the sign motion envelope (default 180).

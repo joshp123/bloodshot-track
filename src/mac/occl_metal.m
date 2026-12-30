@@ -163,7 +163,15 @@ static void f32_to_fp16(const float* src, _Float16* dst, size_t n) {
     for (size_t i = 0; i < n; i++) dst[i] = (_Float16)src[i];
 }
 
-static CVPixelBufferRef make_bgra1024_from_rgba(const uint8_t* rgba, int32_t w, int32_t h) {
+static CVPixelBufferRef make_bgra1024_from_rgba_sub(
+    const uint8_t* rgba, int32_t stride_w, int32_t total_h,
+    int32_t sub_x, int32_t sub_y, int32_t sub_w, int32_t sub_h)
+{
+    if (sub_x < 0) sub_x = 0;
+    if (sub_y < 0) sub_y = 0;
+    if (sub_w <= 0 || sub_x + sub_w > stride_w) sub_w = stride_w - sub_x;
+    if (sub_h <= 0 || sub_y + sub_h > total_h) sub_h = total_h - sub_y;
+    if (sub_w <= 0 || sub_h <= 0) return NULL;
     NSDictionary* attrs = @{
         (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
         (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES,
@@ -178,8 +186,8 @@ static CVPixelBufferRef make_bgra1024_from_rgba(const uint8_t* rgba, int32_t w, 
     uint8_t* dst_base = (uint8_t*)CVPixelBufferGetBaseAddress(pb);
     size_t dst_bpr = CVPixelBufferGetBytesPerRow(pb);
 
-    // Fast vImage scale RGBA8 -> RGBA8 (1024x1024), then permute RGBA -> BGRA in-place!
-    vImage_Buffer srcBuf = { (void*)rgba, (vImagePixelCount)h, (vImagePixelCount)w, (size_t)w * 4 };
+    const uint8_t* sub_ptr = rgba + ((size_t)sub_y * (size_t)stride_w + (size_t)sub_x) * 4;
+    vImage_Buffer srcBuf = { (void*)sub_ptr, (vImagePixelCount)sub_h, (vImagePixelCount)sub_w, (size_t)stride_w * 4 };
     vImage_Buffer dstBuf = { dst_base, 1024, 1024, dst_bpr };
     vImageScale_ARGB8888(&srcBuf, &dstBuf, NULL, kvImageNoFlags);
     const uint8_t permMap[4] = { 2, 1, 0, 3 };
@@ -187,6 +195,10 @@ static CVPixelBufferRef make_bgra1024_from_rgba(const uint8_t* rgba, int32_t w, 
 
     CVPixelBufferUnlockBaseAddress(pb, 0);
     return pb;
+}
+
+static CVPixelBufferRef make_bgra1024_from_rgba(const uint8_t* rgba, int32_t w, int32_t h) {
+    return make_bgra1024_from_rgba_sub(rgba, w, h, 0, 0, w, h);
 }
 
 static void rasterize_quad_mask_1024(const float* q, int32_t roi_w, int32_t roi_h, _Float16* dst) {
@@ -280,17 +292,59 @@ typedef struct {
 static EtamBundle g_etam = { nil, nil, nil, nil };
 static NSString* g_etam_dir = nil;
 
+static void scatter_mask_1024_to_roi_sub_min(
+    MLMultiArray* hi_mask, uint8_t* dst,
+    int32_t mask_w, int32_t mask_h,
+    int32_t roi_w, int32_t roi_h,
+    int32_t sub_x, int32_t sub_y, int32_t sub_w, int32_t sub_h,
+    bool invert)
+{
+    int32_t mx0 = (int32_t)floorf((float)sub_x * (float)mask_w / (float)roi_w);
+    int32_t my0 = (int32_t)floorf((float)sub_y * (float)mask_h / (float)roi_h);
+    int32_t mx1 = (int32_t)ceilf((float)(sub_x + sub_w) * (float)mask_w / (float)roi_w);
+    int32_t my1 = (int32_t)ceilf((float)(sub_y + sub_h) * (float)mask_h / (float)roi_h);
+    if (mx0 < 0) mx0 = 0; if (my0 < 0) my0 = 0;
+    if (mx1 > mask_w) mx1 = mask_w; if (my1 > mask_h) my1 = mask_h;
+    int32_t mw = mx1 - mx0, mh = my1 - my0;
+    if (mw <= 0 || mh <= 0) return;
+    uint8_t* sub_lr = (uint8_t*)malloc((size_t)mw * (size_t)mh);
+    if (!sub_lr) return;
+    resize_mask_1024_to_roi_opt(hi_mask, sub_lr, mw, mh, invert);
+    for (int32_t y = 0; y < mh; y++) {
+        uint8_t* drow = dst + (size_t)(my0 + y) * (size_t)mask_w + (size_t)mx0;
+        const uint8_t* srow = sub_lr + (size_t)y * (size_t)mw;
+        for (int32_t x = 0; x < mw; x++) {
+            if (srow[x] < drow[x]) drow[x] = srow[x];
+        }
+    }
+    free(sub_lr);
+}
+
 static int ensure_etam_loaded(NSString* dir) {
     if (g_etam.encoder && g_etam_dir && [g_etam_dir isEqualToString:dir]) return 0;
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSString* names[4] = {
+        @"EdgeTAMVideoImageEncoder",
+        @"EdgeTAMVideoInitializer",
+        @"EdgeTAMVideoMemoryEncoder",
+        @"EdgeTAMVideoPropagator",
+    };
+    for (int i = 0; i < 4; i++) {
+        NSString* full = [NSString stringWithFormat:@"%@/%@.mlmodelc", dir, names[i]];
+        if (![fm fileExistsAtPath:full]) {
+            fprintf(stderr, "bloodshot-track: missing CoreML model '%s' (pass --models-dir or set BLOODSHOT_TRACK_MODELS_DIR)\n", full.UTF8String);
+            return -11 - i;
+        }
+    }
     NSError* err = nil;
     g_etam.encoder     = load_mlmodel(dir, @"EdgeTAMVideoImageEncoder",  MLComputeUnitsCPUAndNeuralEngine, &err);
-    if (!g_etam.encoder) return -11;
+    if (!g_etam.encoder) { fprintf(stderr, "bloodshot-track: failed loading EdgeTAMVideoImageEncoder: %s\n", err ? err.localizedDescription.UTF8String : "unknown"); return -11; }
     g_etam.initializer = load_mlmodel(dir, @"EdgeTAMVideoInitializer",   MLComputeUnitsAll, &err);
-    if (!g_etam.initializer) return -12;
+    if (!g_etam.initializer) { fprintf(stderr, "bloodshot-track: failed loading EdgeTAMVideoInitializer: %s\n", err ? err.localizedDescription.UTF8String : "unknown"); return -12; }
     g_etam.memEncoder  = load_mlmodel(dir, @"EdgeTAMVideoMemoryEncoder", MLComputeUnitsCPUAndNeuralEngine, &err);
-    if (!g_etam.memEncoder) return -13;
+    if (!g_etam.memEncoder) { fprintf(stderr, "bloodshot-track: failed loading EdgeTAMVideoMemoryEncoder: %s\n", err ? err.localizedDescription.UTF8String : "unknown"); return -13; }
     g_etam.propagator  = load_mlmodel(dir, @"EdgeTAMVideoPropagator",    MLComputeUnitsCPUAndNeuralEngine, &err);
-    if (!g_etam.propagator) return -14;
+    if (!g_etam.propagator) { fprintf(stderr, "bloodshot-track: failed loading EdgeTAMVideoPropagator: %s\n", err ? err.localizedDescription.UTF8String : "unknown"); return -14; }
     g_etam_dir = [dir copy];
     return 0;
 }
@@ -497,6 +551,19 @@ int32_t bs_occl_stream_edgetam(
                     int r_idx = ring_len - 1 - k;
                     f32_to_fp16(ring[r_idx].ptr, pb_ptr + (size_t)(k + 1) * 256, 256);
                 }
+                _Float16* ab = (_Float16*)attnBias.dataPointer;
+                for (int slot = 0; slot < 7; slot++) {
+                    BOOL valid = (slot == 6) || (slot < n_sp);
+                    _Float16 val = valid ? (_Float16)0.0f : (_Float16)(-10000.0f);
+                    _Float16* row = ab + (size_t)slot * 512;
+                    for (int t = 0; t < 512; t++) row[t] = val;
+                }
+                for (int p = 0; p < 16; p++) {
+                    BOOL valid = (p == 0) || (p <= n_pt);
+                    _Float16 val = valid ? (_Float16)0.0f : (_Float16)(-10000.0f);
+                    ab[3584 + p * 4 + 0] = val; ab[3584 + p * 4 + 1] = val;
+                    ab[3584 + p * 4 + 2] = val; ab[3584 + p * 4 + 3] = val;
+                }
 
                 id<MLFeatureProvider> prop = [g_etam.propagator predictionFromFeatures:
                     [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
@@ -585,6 +652,8 @@ int32_t bs_occl_stream_edgetam_fg_multi(
     uint64_t from_frame,
     uint64_t n_frames,
     int32_t roi_x, int32_t roi_y, int32_t roi_w, int32_t roi_h,
+    const int32_t* crop_xy, size_t crop_xy_len,
+    int32_t crop_w, int32_t crop_h,
     const uint8_t* models_dir_ptr, size_t models_dir_len,
     const uint64_t* group_seeds, size_t n_groups,
     const uint64_t* group_pt_offs, size_t group_pt_offs_len,
@@ -602,6 +671,10 @@ int32_t bs_occl_stream_edgetam_fg_multi(
         size_t f_rgba_bytes = (size_t)roi_w * (size_t)roi_h * 4;
         size_t lr_mask_bytes = (size_t)mask_w * (size_t)mask_h;
         if (out_lowres_len < lr_mask_bytes * (size_t)n_frames) return -3;
+        bool use_sub = (crop_xy != NULL && crop_xy_len >= n_frames * 2 && crop_w > 0 && crop_h > 0 &&
+                        (crop_w < roi_w || crop_h < roi_h));
+        int32_t eff_w = use_sub ? crop_w : roi_w;
+        int32_t eff_h = use_sub ? crop_h : roi_h;
 
         NSString* dir = [[NSString alloc] initWithBytes:models_dir_ptr length:models_dir_len encoding:NSUTF8StringEncoding];
         int rc = ensure_etam_loaded(dir);
@@ -623,8 +696,8 @@ int32_t bs_occl_stream_edgetam_fg_multi(
 
         {
             NSError* err = nil;
-            float sx = 1024.0f / (float)roi_w;
-            float sy = 1024.0f / (float)roi_h;
+            float sx = 1024.0f / (float)eff_w;
+            float sy = 1024.0f / (float)eff_h;
 
             // 1. Initialize every group at its seed frame (reusing encSeed across groups sharing a seed frame)
             uint64_t last_seed = UINT64_MAX;
@@ -637,13 +710,15 @@ int32_t bs_occl_stream_edgetam_fg_multi(
                     ret = -18;
                     goto cleanup;
                 }
+                int32_t scx = use_sub ? crop_xy[sidx * 2 + 0] : 0;
+                int32_t scy = use_sub ? crop_xy[sidx * 2 + 1] : 0;
                 if (sidx != last_seed || !cachedEncSeed) {
                     if (bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + sidx, 1,
                                                  roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes) != 0) {
                         ret = -19;
                         goto cleanup;
                     }
-                    CVPixelBufferRef pbSeed = make_bgra1024_from_rgba(chunk_buf, roi_w, roi_h);
+                    CVPixelBufferRef pbSeed = make_bgra1024_from_rgba_sub(chunk_buf, roi_w, roi_h, scx, scy, eff_w, eff_h);
                     if (!pbSeed) { ret = -20; goto cleanup; }
                     cachedEncSeed = [g_etam.encoder predictionFromFeatures:
                         [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"image": [MLFeatureValue featureValueWithPixelBuffer:pbSeed]} error:&err]
@@ -658,10 +733,10 @@ int32_t bs_occl_stream_edgetam_fg_multi(
                 _Float16* pPtr = (_Float16*)ptCoords.dataPointer;
                 int32_t* lPtr = (int32_t*)ptLabels.dataPointer;
                 for (uint64_t k = 0; k < pcnt; k++) {
-                    float px = fg_pts[(poff + k) * 2 + 0];
-                    float py = fg_pts[(poff + k) * 2 + 1];
-                    if (px < 1.0f) px = 1.0f; if (px > (float)(roi_w - 2)) px = (float)(roi_w - 2);
-                    if (py < 1.0f) py = 1.0f; if (py > (float)(roi_h - 2)) py = (float)(roi_h - 2);
+                    float px = fg_pts[(poff + k) * 2 + 0] - (float)scx;
+                    float py = fg_pts[(poff + k) * 2 + 1] - (float)scy;
+                    if (px < 1.0f) px = 1.0f; if (px > (float)(eff_w - 2)) px = (float)(eff_w - 2);
+                    if (py < 1.0f) py = 1.0f; if (py > (float)(eff_h - 2)) py = (float)(eff_h - 2);
                     pPtr[k * 2 + 0] = (_Float16)(px * sx);
                     pPtr[k * 2 + 1] = (_Float16)(py * sy);
                     lPtr[k] = fg_labels[poff + k];
@@ -678,9 +753,6 @@ int32_t bs_occl_stream_edgetam_fg_multi(
                 if (!initOut || err) { ret = -22; goto cleanup; }
 
                 MLMultiArray* seedMask = [initOut featureValueForName:@"high_res_mask"].multiArrayValue;
-                resize_mask_1024_to_roi_opt(seedMask, tmp_lr, mask_w, mask_h, true);
-                uint8_t* dst_s = out_lowres_masks + (size_t)sidx * lr_mask_bytes;
-                for (size_t j = 0; j < lr_mask_bytes; j++) { if (tmp_lr[j] < dst_s[j]) dst_s[j] = tmp_lr[j]; }
 
                 MLMultiArray* seedBin = make_zero_fp16(@[@1, @1, @1024, @1024], &err);
                 {
@@ -711,7 +783,7 @@ int32_t bs_occl_stream_edgetam_fg_multi(
             MLMultiArray* ptrBank     = make_zero_fp16(@[@1, @16, @256], &err);
             MLMultiArray* attnBias    = make_zero_fp16(@[@1, @1, @1, @3648], &err);
 
-            int (^step_group)(size_t, uint64_t, id<MLFeatureProvider>) = ^int(size_t g, uint64_t cur, id<MLFeatureProvider> enc) {
+            int (^step_group)(size_t, uint64_t, id<MLFeatureProvider>, BOOL) = ^int(size_t g, uint64_t cur, id<MLFeatureProvider> enc, BOOL update_ring) {
                 NSError* lerr = nil;
                 memset(spatialBank.dataPointer, 0, (size_t)spatialBank.count * sizeof(_Float16));
                 memset(spatialPos.dataPointer,  0, (size_t)spatialPos.count  * sizeof(_Float16));
@@ -721,7 +793,7 @@ int32_t bs_occl_stream_edgetam_fg_multi(
                 _Float16* pb_ptr = (_Float16*)ptrBank.dataPointer;
                 const float* temporal = temporals + g * 7 * 64;
                 EtamMemEntry* ring = rings + g * 16;
-                int ring_len = ring_lens[g];
+                int ring_len = update_ring ? ring_lens[g] : 0;
 
                 place_mem_slot(&seedEntries[g], 6, 6, temporal, sb, sp);
                 f32_to_fp16(seedEntries[g].ptr, pb_ptr, 256);
@@ -759,25 +831,62 @@ int32_t bs_occl_stream_edgetam_fg_multi(
                 if (!prop || lerr) return -31;
 
                 MLMultiArray* hiMask = [prop featureValueForName:@"high_res_mask"].multiArrayValue;
-                resize_mask_1024_to_roi_opt(hiMask, tmp_lr, mask_w, mask_h, true);
                 uint8_t* dst_f = out_lowres_masks + (size_t)cur * lr_mask_bytes;
-                for (size_t j = 0; j < lr_mask_bytes; j++) { if (tmp_lr[j] < dst_f[j]) dst_f[j] = tmp_lr[j]; }
-
-                float obj_score = 1.0f;
-                ml_to_f32([prop featureValueForName:@"object_score"].multiArrayValue, &obj_score, 1);
-                if (obj_score > 0.0f) {
-                    if (ring_len == 15) {
-                        memmove(&ring[0], &ring[1], 14 * sizeof(EtamMemEntry));
-                        ring_len = 14;
-                    }
-                    ml_to_f32([prop featureValueForName:@"memory_features"].multiArrayValue, ring[ring_len].feat, 512 * 64);
-                    ml_to_f32([prop featureValueForName:@"memory_positions"].multiArrayValue, ring[ring_len].pos, 512 * 64);
-                    ml_to_f32([prop featureValueForName:@"object_pointer"].multiArrayValue, ring[ring_len].ptr, 256);
-                    ring_len++;
+                if (use_sub) {
+                    int32_t ccx = crop_xy[cur * 2 + 0];
+                    int32_t ccy = crop_xy[cur * 2 + 1];
+                    scatter_mask_1024_to_roi_sub_min(hiMask, dst_f, mask_w, mask_h, roi_w, roi_h, ccx, ccy, eff_w, eff_h, true);
+                } else {
+                    resize_mask_1024_to_roi_opt(hiMask, tmp_lr, mask_w, mask_h, true);
+                    for (size_t j = 0; j < lr_mask_bytes; j++) { if (tmp_lr[j] < dst_f[j]) dst_f[j] = tmp_lr[j]; }
                 }
-                ring_lens[g] = ring_len;
+
+                if (update_ring) {
+                    float obj_score = 1.0f;
+                    ml_to_f32([prop featureValueForName:@"object_score"].multiArrayValue, &obj_score, 1);
+                    if (obj_score > 0.0f) {
+                        if (ring_len == 15) {
+                            memmove(&ring[0], &ring[1], 14 * sizeof(EtamMemEntry));
+                            ring_len = 14;
+                        }
+                        ml_to_f32([prop featureValueForName:@"memory_features"].multiArrayValue, ring[ring_len].feat, 512 * 64);
+                        ml_to_f32([prop featureValueForName:@"memory_positions"].multiArrayValue, ring[ring_len].pos, 512 * 64);
+                        ml_to_f32([prop featureValueForName:@"object_pointer"].multiArrayValue, ring[ring_len].ptr, 256);
+                        ring_len++;
+                    }
+                    ring_lens[g] = ring_len;
+                }
                 return 0;
             };
+
+            // 1b. Calibrate each seed frame's mask through the propagator conditioned on its encoded
+            // binary seed memory (ring_len=0) so the initializer frame has the exact same logit dynamic
+            // range as propagated neighbours (eliminates single-frame soft-logit flash on seed frames!).
+            {
+                uint64_t lastSeedEnc = UINT64_MAX;
+                id<MLFeatureProvider> encS = nil;
+                for (size_t g = 0; g < n_groups; g++) {
+                    uint64_t sidx = group_seeds[g];
+                    if (sidx != lastSeedEnc) {
+                        if (bs_occl_decode_roi_rgba8(path_ptr, path_len, fps, from_frame + sidx, 1,
+                                                     roi_x, roi_y, roi_w, roi_h, chunk_buf, f_rgba_bytes) != 0) {
+                            ret = -24; goto cleanup;
+                        }
+                        int32_t scx = use_sub ? crop_xy[sidx * 2 + 0] : 0;
+                        int32_t scy = use_sub ? crop_xy[sidx * 2 + 1] : 0;
+                        CVPixelBufferRef pbS = make_bgra1024_from_rgba_sub(chunk_buf, roi_w, roi_h, scx, scy, eff_w, eff_h);
+                        if (!pbS) { ret = -25; goto cleanup; }
+                        encS = [g_etam.encoder predictionFromFeatures:
+                            [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"image": [MLFeatureValue featureValueWithPixelBuffer:pbS]} error:&err]
+                            error:&err];
+                        CVPixelBufferRelease(pbS);
+                        if (!encS || err) { ret = -26; goto cleanup; }
+                        lastSeedEnc = sidx;
+                    }
+                    int rc_s = step_group(g, sidx, encS, NO);
+                    if (rc_s != 0) { ret = rc_s; goto cleanup; }
+                }
+            }
 
             // 2. Single Forward Sweep: decode & encode each frame ONCE across all groups with seed < cur
             uint64_t min_seed = n_frames, max_seed = 0;
@@ -800,7 +909,9 @@ int32_t bs_occl_stream_edgetam_fg_multi(
                         @autoreleasepool {
                             uint64_t cur = pos + k;
                             NSError* lerr = nil;
-                            CVPixelBufferRef pb = make_bgra1024_from_rgba(chunk_buf + (size_t)k * f_rgba_bytes, roi_w, roi_h);
+                            int32_t ccx = use_sub ? crop_xy[cur * 2 + 0] : 0;
+                            int32_t ccy = use_sub ? crop_xy[cur * 2 + 1] : 0;
+                            CVPixelBufferRef pb = make_bgra1024_from_rgba_sub(chunk_buf + (size_t)k * f_rgba_bytes, roi_w, roi_h, ccx, ccy, eff_w, eff_h);
                             if (!pb) { step_rc = -29; }
                             else {
                                 id<MLFeatureProvider> enc = [g_etam.encoder predictionFromFeatures:
@@ -811,7 +922,7 @@ int32_t bs_occl_stream_edgetam_fg_multi(
                                 else {
                                     for (size_t g = 0; g < n_groups; g++) {
                                         if (cur > group_seeds[g]) {
-                                            int r = step_group(g, cur, enc);
+                                            int r = step_group(g, cur, enc, YES);
                                             if (r != 0) { step_rc = r; break; }
                                         }
                                     }
@@ -841,7 +952,9 @@ int32_t bs_occl_stream_edgetam_fg_multi(
                         @autoreleasepool {
                             uint64_t cur = start + (uint64_t)k;
                             NSError* lerr = nil;
-                            CVPixelBufferRef pb = make_bgra1024_from_rgba(chunk_buf + (size_t)k * f_rgba_bytes, roi_w, roi_h);
+                            int32_t ccx = use_sub ? crop_xy[cur * 2 + 0] : 0;
+                            int32_t ccy = use_sub ? crop_xy[cur * 2 + 1] : 0;
+                            CVPixelBufferRef pb = make_bgra1024_from_rgba_sub(chunk_buf + (size_t)k * f_rgba_bytes, roi_w, roi_h, ccx, ccy, eff_w, eff_h);
                             if (!pb) { step_rc = -29; }
                             else {
                                 id<MLFeatureProvider> enc = [g_etam.encoder predictionFromFeatures:
@@ -852,7 +965,7 @@ int32_t bs_occl_stream_edgetam_fg_multi(
                                 else {
                                     for (size_t g = 0; g < n_groups; g++) {
                                         if (cur < group_seeds[g]) {
-                                            int r = step_group(g, cur, enc);
+                                            int r = step_group(g, cur, enc, YES);
                                             if (r != 0) { step_rc = r; break; }
                                         }
                                     }
@@ -1123,11 +1236,13 @@ static const char* kOcclMetalSource =
 "    outBandFlags[idx] = float2(fgRaw, bgRaw);\n"
 "\n"
 "    float core = fgRaw;\n"
+"    int erR = (u.fgMode != 0) ? 3 : 5;\n"
+"    int erR2 = erR * erR;\n"
 "    if (core > 0.5f) {\n"
-"        for (int dy = -5; dy <= 5 && core > 0.5f; dy++) {\n"
+"        for (int dy = -erR; dy <= erR && core > 0.5f; dy++) {\n"
 "            int yy = clamp(y + dy, 0, u.th - 1);\n"
-"            for (int dx = -5; dx <= 5; dx++) {\n"
-"                if (dx * dx + dy * dy > 25) continue;\n"
+"            for (int dx = -erR; dx <= erR; dx++) {\n"
+"                if (dx * dx + dy * dy > erR2) continue;\n"
 "                int xx = clamp(x + dx, 0, u.tw - 1);\n"
 "                if (bLin[size_t(yy) * size_t(u.tw) + size_t(xx)].w >= 0.04f) {\n"
 "                    core = 0.0f;\n"
@@ -1228,7 +1343,8 @@ static const char* kOcclMetalSource =
 "    float3 F_pure = mix(F_far, F_near, wNear);\n"
 "\n"
 "    if (u.fgMode != 0) {\n"
-"        outFlinW[idx] = float4(F_pure, wBase);\n"
+"        float3 fOut = (n1.w > 0.04f) ? (n1.xyz / max(n1.w, 1e-4f)) : float3(0.0f);\n"
+"        outFlinW[idx] = float4(fOut, wBase);\n"
 "        return;\n"
 "    }\n"
 "\n"
@@ -1456,14 +1572,6 @@ static const char* kOcclMetalSource =
 "    int y1 = min(y0 + 1, u.th - 1);\n"
 "\n"
 "    size_t off = (size_t(gid.y) * size_t(hw) + size_t(gid.x)) * 3;\n"
-"    // In fgMode, foreground objects have crisp/optical edges where the real camera pixel IS clean foreground;\n"
-"    // emitting Gaussian-extrapolated F_local paints coloured fog onto any soft mask tail. Keep F_local zero!\n"
-"    if (u.fgMode != 0) {\n"
-"        outFhalf[off + 0] = 0;\n"
-"        outFhalf[off + 1] = 0;\n"
-"        outFhalf[off + 2] = 0;\n"
-"        return;\n"
-"    }\n"
 "    // Zero unused F_local outside the active soft-edge band (+4px margin for bilinear sampling!)\n"
 "    // Compositor only uses F_local when 0 < W < 1; zeroing flat interiors boosts LZ4 compression >10x!\n"
 "    bool nearEdge = false;\n"
@@ -1472,7 +1580,7 @@ static const char* kOcclMetalSource =
 "    for (int yy = sy0; yy <= sy1 && !nearEdge; yy += 2) {\n"
 "        for (int xx = sx0; xx <= sx1; xx += 2) {\n"
 "            float wv = flinW[size_t(yy) * size_t(u.tw) + size_t(xx)].w;\n"
-"            if (wv > 0.08f && wv < 0.92f) { nearEdge = true; break; }\n"
+"            if (wv > 0.06f && wv < 0.94f) { nearEdge = true; break; }\n"
 "        }\n"
 "    }\n"
 "    if (!nearEdge) {\n"
@@ -1487,6 +1595,12 @@ static const char* kOcclMetalSource =
 "        flinW[size_t(y1) * size_t(u.tw) + size_t(x0)].xyz +\n"
 "        flinW[size_t(y1) * size_t(u.tw) + size_t(x1)].xyz\n"
 "    );\n"
+"    if (f.x + f.y + f.z <= 1e-5f) {\n"
+"        outFhalf[off + 0] = 0;\n"
+"        outFhalf[off + 1] = 0;\n"
+"        outFhalf[off + 2] = 0;\n"
+"        return;\n"
+"    }\n"
 "    outFhalf[off + 0] = uchar(clamp(lin_to_bt709(f.x) * 255.0f + 0.5f, 0.0f, 255.0f));\n"
 "    outFhalf[off + 1] = uchar(clamp(lin_to_bt709(f.y) * 255.0f + 0.5f, 0.0f, 255.0f));\n"
 "    outFhalf[off + 2] = uchar(clamp(lin_to_bt709(f.z) * 255.0f + 0.5f, 0.0f, 255.0f));\n"
@@ -1809,34 +1923,39 @@ int32_t bs_occl_refine_stream_frame(
             [cb commit];
             [cb waitUntilCompleted];
         }
-        if (*(uint32_t*)ctx.bFgCnt.contents < 80u) return 0;
+        uint32_t preMin = (ctx.fgMode != 0) ? 12u : 40u;
+        if (*(uint32_t*)ctx.bFgCnt.contents < preMin) return 0;
 
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         NSUInteger hw = ((NSUInteger)tw + 1) / 2;
         NSUInteger hh = ((NSUInteger)th + 1) / 2;
 
+        // Always compute eroded foreground core + local foreground colour F_near (in fgMode use tight r=16/sigma=6
+        // so thin edges like pork/wires get clean decontaminated colour without 72px far fog!)
+        [enc setComputePipelineState:g_psoErode];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
+        [enc setBuffer:ctx.bBlin  offset:0 atIndex:2];
+        [enc setBuffer:ctx.bFgPre offset:0 atIndex:3];
+        [enc setBuffer:ctx.bBand0 offset:0 atIndex:4];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+        u.sigma = (ctx.fgMode != 0) ? 6.0f : 12.0f;
+        u.radius = (ctx.fgMode != 0) ? 16 : 32;
+        u.dir = 0;
+        [enc setComputePipelineState:g_psoGauss];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bFgPre offset:0 atIndex:1];
+        [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:2];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        u.dir = 1;
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bTmpF4  offset:0 atIndex:1];
+        [enc setBuffer:ctx.bFgNear offset:0 atIndex:2];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
         if (ctx.fgMode == 0) {
-            [enc setComputePipelineState:g_psoErode];
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
-            [enc setBuffer:ctx.bBlin  offset:0 atIndex:2];
-            [enc setBuffer:ctx.bFgPre offset:0 atIndex:3];
-            [enc setBuffer:ctx.bBand0 offset:0 atIndex:4];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            u.sigma = 12.0f; u.radius = 32; u.dir = 0;
-            [enc setComputePipelineState:g_psoGauss];
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:ctx.bFgPre offset:0 atIndex:1];
-            [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:2];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-            u.dir = 1;
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:ctx.bTmpF4  offset:0 atIndex:1];
-            [enc setBuffer:ctx.bFgNear offset:0 atIndex:2];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
             u.sigma = 40.0f; u.radius = 72; u.dir = 0;
             [enc setBytes:&u length:sizeof(u) atIndex:0];
             [enc setBuffer:ctx.bFgPre offset:0 atIndex:1];
@@ -1860,24 +1979,23 @@ int32_t bs_occl_refine_stream_frame(
             [enc setBuffer:ctx.bBand1 offset:0 atIndex:1];
             [enc setBuffer:ctx.bBand0 offset:0 atIndex:2];
             [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-
-            [enc setComputePipelineState:g_psoSolve];
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:ctx.bPlin   offset:0 atIndex:1];
-            [enc setBuffer:ctx.bBlin   offset:0 atIndex:2];
-            [enc setBuffer:ctx.bFgNear offset:0 atIndex:3];
-            [enc setBuffer:ctx.bFgFar  offset:0 atIndex:4];
-            [enc setBuffer:ctx.bBand0  offset:0 atIndex:5];
-            [enc setBuffer:ctx.bFlinW  offset:0 atIndex:6];
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         }
 
-        // Full-4K 2-pass perceptual RGB Guided Filter (in fgMode reads wBase directly from bBlin, skipping 8 wasted passes!)
-        id<MTLBuffer> wInBuf = (ctx.fgMode != 0) ? ctx.bBlin : ctx.bFlinW;
+        [enc setComputePipelineState:g_psoSolve];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bPlin   offset:0 atIndex:1];
+        [enc setBuffer:ctx.bBlin   offset:0 atIndex:2];
+        [enc setBuffer:ctx.bFgNear offset:0 atIndex:3];
+        [enc setBuffer:ctx.bFgFar  offset:0 atIndex:4];
+        [enc setBuffer:ctx.bBand0  offset:0 atIndex:5];
+        [enc setBuffer:ctx.bFlinW  offset:0 atIndex:6];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+
+        // Full-4K 2-pass perceptual RGB Guided Filter
         [enc setComputePipelineState:g_psoGuidedAB];
         [enc setBytes:&u length:sizeof(u) atIndex:0];
         [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
-        [enc setBuffer:wInBuf     offset:0 atIndex:2];
+        [enc setBuffer:ctx.bFlinW offset:0 atIndex:2];
         [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:3];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
@@ -1885,36 +2003,31 @@ int32_t bs_occl_refine_stream_frame(
         [enc setComputePipelineState:g_psoPolish];
         [enc setBytes:&u length:sizeof(u) atIndex:0];
         [enc setBuffer:ctx.bPlin  offset:0 atIndex:1];
-        [enc setBuffer:wInBuf     offset:0 atIndex:2];
+        [enc setBuffer:ctx.bFlinW offset:0 atIndex:2];
         [enc setBuffer:ctx.bTmpF4 offset:0 atIndex:3];
         [enc setBuffer:ctx.bOutW  offset:0 atIndex:4];
         [enc setBuffer:ctx.bFgCnt offset:0 atIndex:5];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        if (ctx.fgMode == 0) {
-            [enc setComputePipelineState:g_psoPackF];
-            [enc setBytes:&u length:sizeof(u) atIndex:0];
-            [enc setBuffer:ctx.bFlinW offset:0 atIndex:1];
-            [enc setBuffer:ctx.bOutF  offset:0 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((hw + 15) / 16, (hh + 15) / 16, 1)
-                threadsPerThreadgroup:tg];
-        }
+        [enc setComputePipelineState:g_psoPackF];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:ctx.bFlinW offset:0 atIndex:1];
+        [enc setBuffer:ctx.bOutF  offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((hw + 15) / 16, (hh + 15) / 16, 1)
+            threadsPerThreadgroup:tg];
 
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
 
-        if (*(uint32_t*)ctx.bFgCnt.contents < 200u) return 0;
+        uint32_t postMin = (ctx.fgMode != 0) ? 16u : 80u;
+        if (*(uint32_t*)ctx.bFgCnt.contents < postMin) return 0;
 
         size_t wBytes = (size_t)tw * (size_t)th;
         size_t fBytes = (size_t)hw * (size_t)hh * 3;
         if (wBytes + fBytes > out_planar_len) return -4;
         memcpy(out_planar, ctx.bOutW.contents, wBytes);
-        if (ctx.fgMode != 0) {
-            memset(out_planar + wBytes, 0, fBytes);
-        } else {
-            memcpy(out_planar + wBytes, ctx.bOutF.contents, fBytes);
-        }
+        memcpy(out_planar + wBytes, ctx.bOutF.contents, fBytes);
         return 1;
     }
 }

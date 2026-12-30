@@ -30,6 +30,8 @@ extern service OcclHost {
         from_frame: u64,
         n_frames: u64,
         roi_x: i32, roi_y: i32, roi_w: i32, roi_h: i32,
+        crop_xy: [i32],
+        crop_w: i32, crop_h: i32,
         models_dir: [u8],
         group_seeds: [u64],
         group_pt_offs: [u64],
@@ -142,7 +144,7 @@ priv fn parse_occlude_spans(raw: str, from_f: u64, n_frames: u64) -> Vec<bool> f
 }
 
 /// Runs bounded-memory streaming Apple Silicon occlusion prep and writes a `.bsoc` v2 cache.
-pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost } fails { Problem } {
+pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, std.sys.Env, OcclHost } fails { Problem } {
     let t_total0 = std.perf.now_ns()
     ensure_parent_dir(a.output)?
 
@@ -196,6 +198,32 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
             let low_ncc = idx < anc.ncc.len() && anc.ncc[idx] < 0.25
             let interp = idx < anc.status.len() && anc.status[idx] == "interpolated"
             track_valid.push(!(is_extrap && interp && low_ncc))
+        }
+        // Honour explicit --from-frame / --to-frame sub-window clamp on --scene!
+        let sc_end = from_f + quads.len() - 1
+        let clamp_f0 = match a.from_frame {
+            .Some(v) => std.num.max(from_f, v),
+            .None => from_f,
+        }
+        let clamp_f1 = match a.to_frame {
+            .Some(v) => std.num.min(sc_end, v),
+            .None => sc_end,
+        }
+        if clamp_f1 < clamp_f0 {
+            fail problem("--from-frame/--to-frame [$clamp_f0..$clamp_f1] does not overlap scene [$from_f..$sc_end]")
+        }
+        if clamp_f0 > from_f || clamp_f1 < sc_end {
+            let s0 = clamp_f0 - from_f
+            let s1 = clamp_f1 - from_f
+            let sub_q: Vec<Quad> = []
+            let sub_v: Vec<bool> = []
+            for idx in s0..(s1 + 1) {
+                sub_q.push(quads[idx])
+                sub_v.push(track_valid[idx])
+            }
+            quads = move sub_q
+            track_valid = move sub_v
+            from_f = clamp_f0
         }
         default_seed_i = if anc.ref_frame >= from_f && anc.ref_frame < from_f + quads.len() {
             anc.ref_frame - from_f
@@ -309,8 +337,8 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
     let roi_w = std.num.max(64i32, rx1 - rx0)
     let roi_h = std.num.max(64i32, ry1 - ry0)
 
-    // Compact low-res mask grid (<= 512px wide; EdgeTAM's native mask decoder is 256x256).
-    let mask_w = std.num.min(roi_w, 512i32)
+    // Higher-res low-res mask storage (<= 768px wide) preserves sharper per-frame EdgeTAM detail into Metal.
+    let mask_w = std.num.min(roi_w, 768i32)
     let mask_h = std.num.max(32i32, (roi_h.to_u64() * mask_w.to_u64() / roi_w.to_u64()).to_i32())
 
     // Pick <= 24 evenly spaced reservoir frame indices for building the canonical clean plate B_can.
@@ -392,6 +420,9 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
 
     // Fast path: verified crossing-free sign -> pure geometry `.bsoc` v2 with zero-byte clear frames!
     if !any_active {
+        if a.matte_edit is .Some(me_raw) && !me_raw.trim().is_empty() {
+            fail problem("--matte-edit cannot be combined with --clear (omit --clear to apply canonical UV matte edits)")
+        }
         let comp_frames: Vec<BsocCompressedFrame> = []
         for i in 0..n_frames {
             let ux0 = uhd_boxes[i * 4 + 0]
@@ -492,14 +523,53 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
     let clean_masks: Vec<u8> = []
     let fg_mode = 0i32
 
+    // Resolve CoreML EdgeTAM models directory and validate all 4 bundles exist BEFORE decoding video!
+    let models_dir = a.models_dir ?? (std.sys.Env.var("BLOODSHOT_TRACK_MODELS_DIR") ?? "")
+    if models_dir.trim().is_empty() {
+        fail problem("missing --models-dir (or set BLOODSHOT_TRACK_MODELS_DIR to the EdgeTAM v1.2 .mlmodelc directory)")
+    }
+    let req_models = [
+        "EdgeTAMVideoImageEncoder.mlmodelc",
+        "EdgeTAMVideoInitializer.mlmodelc",
+        "EdgeTAMVideoMemoryEncoder.mlmodelc",
+        "EdgeTAMVideoPropagator.mlmodelc",
+    ]
+    for rm in req_models {
+        let mp = "$models_dir/$rm"
+        if !(std.sys.Fs.exists(mp) ?? false) {
+            fail problem("missing CoreML EdgeTAM model bundle: $mp")
+        }
+    }
+
+    // Compute tight per-frame sign-centered EdgeTAM crop window inside [roi_x..roi_x+roi_w, roi_y..roi_y+roi_h]
+    // so wide walking trajectories (e.g. 3000px pan) keep 2x-3x higher spatial density into EdgeTAM's 1024x1024 encoder!
+    let max_fw = 0.0
+    let max_fh = 0.0
+    for si in 0..sub_n {
+        let q = quads[sub_start + si]
+        let qx0 = src_w.to_f64(); let qy0 = src_h.to_f64(); let qx1 = 0.0; let qy1 = 0.0
+        for k in 0..4u64 {
+            if q.c[k].x < qx0 { qx0 = q.c[k].x }
+            if q.c[k].y < qy0 { qy0 = q.c[k].y }
+            if q.c[k].x > qx1 { qx1 = q.c[k].x }
+            if q.c[k].y > qy1 { qy1 = q.c[k].y }
+        }
+        if qx1 - qx0 > max_fw { max_fw = qx1 - qx0 }
+        if qy1 - qy0 > max_fh { max_fh = qy1 - qy0 }
+    }
+    let crop_w = std.num.min(roi_w, std.num.max(256i32, ((max_fw.ceil().to_i32() + pad * 2 + 1) / 2) * 2))
+    let crop_h = std.num.min(roi_h, std.num.max(256i32, ((max_fh.ceil().to_i32() + pad * 2 + 1) / 2) * 2))
+
+    // Parse foreground groups BEFORE computing crop_xy so every seed frame's crop encompasses all prompts
+    // (positive and negative) with margin instead of silently clamping out-of-crop prompts to the border.
+    let fg_g_seeds: Vec<u64> = []
+    let fg_g_offs: Vec<u64> = []
+    let fg_g_cnts: Vec<u64> = []
+    let fg_flat_pts: Vec<f32> = []
+    let fg_flat_labels: Vec<i32> = []
     if a.fg_objects is .Some(fg_spec) && !fg_spec.trim().is_empty() {
         fg_mode = 1i32
         let groups = parse_fg_object_groups(fg_spec, quads.view_of(), from_f, seed_i, rx0, ry0)?
-        let g_seeds: Vec<u64> = []
-        let g_offs: Vec<u64> = []
-        let g_cnts: Vec<u64> = []
-        let flat_pts: Vec<f32> = []
-        let flat_labels: Vec<i32> = []
         for g in groups {
             let g_seed_i = if g.seed_frame is .Some(sf) {
                 if sf < sub_from || sf >= sub_from + sub_n {
@@ -509,35 +579,117 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
             } else {
                 sub_seed_i
             }
-            g_seeds.push(g_seed_i)
-            g_offs.push(flat_labels.len())
-            g_cnts.push(g.labels.len())
-            for p in g.pts { flat_pts.push(p) }
-            for l in g.labels { flat_labels.push(l) }
+            fg_g_seeds.push(g_seed_i)
+            fg_g_offs.push(fg_flat_labels.len())
+            fg_g_cnts.push(g.labels.len())
+            let q = quads[sub_start + g_seed_i]
+            let bx0 = roi_w.to_f64(); let by0 = roi_h.to_f64(); let bx1 = 0.0; let by1 = 0.0
+            for k in 0..4u64 {
+                let qx = q.c[k].x - rx0.to_f64()
+                let qy = q.c[k].y - ry0.to_f64()
+                if qx < bx0 { bx0 = qx }
+                if qy < by0 { by0 = qy }
+                if qx > bx1 { bx1 = qx }
+                if qy > by1 { by1 = qy }
+            }
+            for k in 0..g.labels.len() {
+                let px = g.pts[k * 2 + 0].to_f64()
+                let py = g.pts[k * 2 + 1].to_f64()
+                if px - 24.0 < bx0 { bx0 = px - 24.0 }
+                if py - 24.0 < by0 { by0 = py - 24.0 }
+                if px + 24.0 > bx1 { bx1 = px + 24.0 }
+                if py + 24.0 > by1 { by1 = py + 24.0 }
+            }
+            let need_w = std.num.min(roi_w, (((bx1 - bx0).ceil().to_i32() + 3) / 2) * 2)
+            let need_h = std.num.min(roi_h, (((by1 - by0).ceil().to_i32() + 3) / 2) * 2)
+            if need_w > crop_w { crop_w = need_w }
+            if need_h > crop_h { crop_h = need_h }
+            for p in g.pts { fg_flat_pts.push(p) }
+            for l in g.labels { fg_flat_labels.push(l) }
         }
+    }
+
+    let crop_xy: Vec<i32> = []
+    for si in 0..sub_n {
+        let q = quads[sub_start + si]
+        let cx = 0.25 * (q.c[0].x + q.c[1].x + q.c[2].x + q.c[3].x) - rx0.to_f64()
+        let cy = 0.25 * (q.c[0].y + q.c[1].y + q.c[2].y + q.c[3].y) - ry0.to_f64()
+        let ox = std.num.clamp<i32>(cx.round().to_i32() - crop_w / 2, 0i32, std.num.max(0i32, roi_w - crop_w))
+        let oy = std.num.clamp<i32>(cy.round().to_i32() - crop_h / 2, 0i32, std.num.max(0i32, roi_h - crop_h))
+        crop_xy.push(ox)
+        crop_xy.push(oy)
+    }
+    if fg_mode == 1i32 {
+        for gi in 0..fg_g_seeds.len() {
+            let si = fg_g_seeds[gi]
+            let off = fg_g_offs[gi]
+            let cnt = fg_g_cnts[gi]
+            let ox = crop_xy[si * 2 + 0]
+            let oy = crop_xy[si * 2 + 1]
+            for k in 0..cnt {
+                let px = fg_flat_pts[(off + k) * 2 + 0].round().to_i32()
+                let py = fg_flat_pts[(off + k) * 2 + 1].round().to_i32()
+                if px - 24 < ox { ox = px - 24 }
+                if px + 24 > ox + crop_w { ox = px + 24 - crop_w }
+                if py - 24 < oy { oy = py - 24 }
+                if py + 24 > oy + crop_h { oy = py + 24 - crop_h }
+            }
+            crop_xy[si * 2 + 0] = std.num.clamp<i32>(ox, 0i32, std.num.max(0i32, roi_w - crop_w))
+            crop_xy[si * 2 + 1] = std.num.clamp<i32>(oy, 0i32, std.num.max(0i32, roi_h - crop_h))
+        }
+    }
+
+    // Load and validate optional --matte-edit PNG BEFORE running EdgeTAM or opening Metal contexts!
+    let edit_img: Option<image.Image> = .None
+    let edit_f0 = from_f
+    let edit_f1 = from_f + n_frames - 1
+    if a.matte_edit is .Some(me_raw) && !me_raw.trim().is_empty() {
+        let me_s = me_raw.trim().clone()
+        let me_path = me_s.clone()
+        if me_s.starts_with("@") {
+            let rest = me_s[1..me_s.len()].clone()
+            let sp = rest.split(":")
+            if sp.len() >= 3 {
+                edit_f0 = (try std.num.parse_u64(sp[0].trim())).ok() ?? fail problem("bad --matte-edit start frame in '$me_s'")
+                edit_f1 = (try std.num.parse_u64(sp[1].trim())).ok() ?? fail problem("bad --matte-edit end frame in '$me_s'")
+                let prefix_len = sp[0].len() + sp[1].len() + 3
+                me_path = me_s[prefix_len..me_s.len()].trim().clone()
+            }
+        }
+        let eb = std.sys.Fs.read(me_path) catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot read --matte-edit '$me_path' ($kind)"),
+        }
+        let eim = image.decode(eb.view_of(), image.Caps {}) catch {
+            _ => fail problem("cannot decode --matte-edit PNG '$me_path'"),
+        }
+        edit_img = .Some(move eim)
+    }
+
+    if fg_mode == 1i32 {
         let rc_fg = OcclHost.stream_edgetam_fg_multi(
             std.bytes.of_str(a.input), fps, sub_from, sub_n,
             rx0, ry0, roi_w, roi_h,
-            std.bytes.of_str(a.models_dir),
-            g_seeds.view_of(), g_offs.view_of(), g_cnts.view_of(),
-            flat_pts.view_of(), flat_labels.view_of(),
+            crop_xy.view_of(), crop_w, crop_h,
+            std.bytes.of_str(models_dir),
+            fg_g_seeds.view_of(), fg_g_offs.view_of(), fg_g_cnts.view_of(),
+            fg_flat_pts.view_of(), fg_flat_labels.view_of(),
             mask_w, mask_h,
             mut lowres_masks,
         )
-        if rc_fg != 0i32 { fail problem("multi-object foreground EdgeTAM failed (code $rc_fg) — check --models-dir") }
+        if rc_fg != 0i32 { fail problem("multi-object foreground EdgeTAM failed (code $rc_fg) — check --models-dir '$models_dir'") }
     } else {
         clean_rgba = Vec.filled<u8>(n_clean * roi_w.to_u64() * roi_h.to_u64() * 4, 0u8)
         clean_masks = Vec.filled<u8>(n_clean * roi_w.to_u64() * roi_h.to_u64(), 0u8)
         let rc_etam = OcclHost.stream_edgetam(
             std.bytes.of_str(a.input), fps, sub_from, sub_n,
             rx0, ry0, roi_w, roi_h,
-            std.bytes.of_str(a.models_dir),
+            std.bytes.of_str(models_dir),
             sub_seed_i, seed_quad_roi.view_of(),
             mask_w, mask_h,
             sub_sample_indices.view_of(),
             mut lowres_masks, mut clean_rgba, mut clean_masks,
         )
-        if rc_etam != 0i32 { fail problem("streaming EdgeTAM failed (code $rc_etam) — check --models-dir") }
+        if rc_etam != 0i32 { fail problem("streaming EdgeTAM failed (code $rc_etam) — check --models-dir '$models_dir'") }
     }
     let etam_ms = (std.perf.now_ns() - t_etam0).to_f64() / 1.0e6
 
@@ -589,7 +741,51 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
                 stream_err = .Some("Metal streaming refine failed on frame $i (code $rc)")
                 break
             }
-            if active_mask[i] && rc > 0i32 && tw > 0i32 && th > 0i32 {
+            let src_fi = from_f + i
+            let has_fg = rc > 0i32
+            if active_mask[i] && tw > 0i32 && th > 0i32 && edit_img is .Some(eim) && src_fi >= edit_f0 && src_fi <= edit_f1 {
+                let w_len = tw.to_u64() * th.to_u64()
+                let plen = bsoc_planar_len(tw.to_u64(), th.to_u64())
+                if !has_fg {
+                    for p in 0..w_len { tile_scratch[p] = 255u8 }
+                    for p in w_len..plen { tile_scratch[p] = 0u8 }
+                }
+                let ew = eim.w.to_i64()
+                let eh = eim.h.to_i64()
+                let fg_cnt = 0u64
+                let edited_fg = false
+                for py in 0..th.to_u64() {
+                    let fy = (ty0 + py.to_i32()).to_f32()
+                    for px in 0..tw.to_u64() {
+                        let fx = (tx0 + px.to_i32()).to_f32()
+                        let pw = hr[6] * fx + hr[7] * fy + hr[8]
+                        if pw.abs() > 1.0e-6 {
+                            let su = (hr[0] * fx + hr[1] * fy + hr[2]) / pw
+                            let sv = (hr[3] * fx + hr[4] * fy + hr[5]) / pw
+                            if su >= 0.0 && su <= 1.0 && sv >= 0.0 && sv <= 1.0 {
+                                let ex = std.num.clamp<i64>((su * (ew - 1).to_f32()).round().to_i64(), 0, ew - 1).to_u64()
+                                let ey = std.num.clamp<i64>((sv * (eh - 1).to_f32()).round().to_i64(), 0, eh - 1).to_u64()
+                                let eidx = (ey * ew.to_u64() + ex) * 4
+                                let er = eim.pixels[eidx + 0]
+                                let eg = eim.pixels[eidx + 1]
+                                let eb = eim.pixels[eidx + 2]
+                                let ea = eim.pixels[eidx + 3]
+                                if ea > 128u8 {
+                                    if eg > 200u8 && er < 80u8 && eb < 80u8 {
+                                        tile_scratch[py * tw.to_u64() + px] = 0u8
+                                        edited_fg = true
+                                    } else if er > 200u8 && eg < 80u8 && eb < 80u8 {
+                                        tile_scratch[py * tw.to_u64() + px] = 255u8
+                                    }
+                                }
+                            }
+                        }
+                        if tile_scratch[py * tw.to_u64() + px] < 128u8 { fg_cnt += 1 }
+                    }
+                }
+                has_fg = fg_cnt >= 12u64 || (edited_fg && fg_cnt > 0u64)
+            }
+            if active_mask[i] && has_fg && tw > 0i32 && th > 0i32 {
                 let plen = bsoc_planar_len(tw.to_u64(), th.to_u64())
                 occl_cnt += 1
                 raw_planar_bytes += plen
