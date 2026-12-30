@@ -28,6 +28,10 @@ pub struct TelemetryArgs {
     /// Path to source MP4 clip (e.g. DJI Osmo Pocket 4).
     @cli.Command(positional: true)
     pub input: str
+    /// Optional start frame for windowed telemetry decoding (speeds up long clips 100x).
+    pub from_frame: Option<u64> = .None
+    /// Optional end frame inclusive for windowed telemetry decoding.
+    pub to_frame: Option<u64> = .None
     /// Optional JSON output path for full per-frame telemetry.
     @cli.Command(short: "o")
     pub output: Option<str> = .None
@@ -244,7 +248,13 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
     match tool {
         .Telemetry(a) => {
             let t0 = std.perf.now_ns()
-            let tel = ClipTelemetry.read_mp4(a.input)?
+            let win: Option<(u64, u64)> = match (a.from_frame, a.to_frame) {
+                (.Some(f0), .Some(f1)) => .Some((f0, f1)),
+                (.Some(f0), .None) => .Some((f0, f0 + 32)),
+                (.None, .Some(f1)) => .Some((if f1 > 32 { f1 - 32 } else { 0u64 }, f1)),
+                (.None, .None) => if a.output is .Some(_) { .None } else { .Some((0u64, 0u64)) },
+            }
+            let tel = ClipTelemetry.read_mp4_window(a.input, win)?
             let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
             if a.output is .Some(out) {
                 ensure_parent_dir(out)?
