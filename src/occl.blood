@@ -450,7 +450,7 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         }
     }
 
-    // Compute tight active processing window covering all crossing spans + seed frame
+    // Compute tight active processing window covering all crossing spans + default seed + explicit `@frame` fg seeds
     // so frames outside declared crossings NEVER decode video, run EdgeTAM, or allocate low-res masks!
     let sub_start = seed_i
     let sub_end = seed_i
@@ -460,6 +460,9 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
             let hi = std.num.min(n_frames - 1, i + 4)
             if lo < sub_start { sub_start = lo }
             if hi > sub_end { sub_end = hi }
+        } else if roi_mask[i] {
+            if i < sub_start { sub_start = i }
+            if i > sub_end { sub_end = i }
         }
     }
     let sub_n = sub_end - sub_start + 1
