@@ -66,6 +66,15 @@ extern service OcclHost {
     ) -> i32 = "bs_occl_refine_stream_frame"
 
     fn refine_stream_close(ctx: u64) -> i32 = "bs_occl_refine_stream_close"
+
+    fn inpaint_lama(
+        model_path: [u8],
+        rgba_in: [u8],
+        mask_in: [u8],
+        w: i32,
+        h: i32,
+        mut rgba_out: [u8],
+    ) -> i32 = "bs_inpaint_lama"
 }
 
 @derive(std.Json)
@@ -985,6 +994,147 @@ priv fn parse_fg_object_groups(
     }
     if out.is_empty() { fail problem("--fg-objects contained no valid groups") }
     out
+}
+
+@derive(std.Json)
+pub struct InpaintReport {
+    pub width: u32
+    pub height: u32
+    pub mask_px: u64
+    pub elapsed_ms: f64
+    pub output: str
+}
+
+/// Native Apple Silicon CoreML Big-LaMa inpainting (`bloodshot-track inpaint`) — zero Python, zero PyTorch.
+pub fn run_inpaint(a: InpaintArgs) -> InpaintReport needs { std.sys.Fs, std.sys.Env, OcclHost } fails { Problem } {
+    let t0 = std.perf.now_ns()
+    let model_path = a.model ?? (std.sys.Env.var("BLOODSHOT_LAMA_MODEL") ?? "")
+    if model_path.trim().is_empty() {
+        fail problem("missing --model (or set BLOODSHOT_LAMA_MODEL to compiled LaMa1024.mlmodelc)")
+    }
+    if !(std.sys.Fs.exists(model_path) ?? false) {
+        fail problem("missing CoreML LaMa model bundle: $model_path")
+    }
+    let img_bytes = std.sys.Fs.read(a.image) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read --image '${a.image}' ($kind)"),
+    }
+    let img = image.decode(img_bytes.view_of(), image.Caps {}) catch {
+        _ => fail problem("cannot decode --image '${a.image}'"),
+    }
+    let msk_bytes = std.sys.Fs.read(a.mask) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read --mask '${a.mask}' ($kind)"),
+    }
+    let msk = image.decode(msk_bytes.view_of(), image.Caps {}) catch {
+        _ => fail problem("cannot decode --mask '${a.mask}'"),
+    }
+    if msk.w != img.w || msk.h != img.h {
+        fail problem("--mask size ${msk.w}x${msk.h} does not match --image size ${img.w}x${img.h}")
+    }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let n_px = w * h
+
+    // Extract single-channel hole mask (opaque white / bright luma >= 128 -> 255, else 0)
+    let raw_m: Vec<u8> = Vec.filled<u8>(n_px, 0u8)
+    for i in 0..n_px {
+        let idx = i * 4
+        let lum = (msk.pixels[idx + 0].to_u32() * 77u32 + msk.pixels[idx + 1].to_u32() * 150u32 + msk.pixels[idx + 2].to_u32() * 29u32) >> 8u32
+        let alpha = msk.pixels[idx + 3].to_u32()
+        if alpha >= 128u32 && lum >= 128u32 { raw_m[i] = 255u8 }
+    }
+
+    // Optional circular dilation in pixels (cleans anti-aliased glyph halos around text masks)
+    let dil_r = std.num.min<i64>(a.dilate.to_i64(), 32i64)
+    let hole_m: Vec<u8> = if dil_r > 0 {
+        let dst: Vec<u8> = Vec.filled<u8>(n_px, 0u8)
+        let r2 = dil_r * dil_r
+        let wi = w.to_i64()
+        let hi = h.to_i64()
+        for y in 0..hi {
+            let y0 = std.num.max<i64>(0, y - dil_r)
+            let y1 = std.num.min<i64>(hi - 1, y + dil_r)
+            for x in 0..wi {
+                let x0 = std.num.max<i64>(0, x - dil_r)
+                let x1 = std.num.min<i64>(wi - 1, x + dil_r)
+                let hit = false
+                for yy in y0..(y1 + 1) {
+                    let dy = yy - y
+                    for xx in x0..(x1 + 1) {
+                        let dx = xx - x
+                        if dx * dx + dy * dy <= r2 && raw_m[yy.to_u64() * w + xx.to_u64()] >= 128u8 {
+                            hit = true
+                            break
+                        }
+                    }
+                    if hit { break }
+                }
+                if hit { dst[y.to_u64() * w + x.to_u64()] = 255u8 }
+            }
+        }
+        move dst
+    } else {
+        move raw_m
+    }
+
+    let mask_px = 0u64
+    for i in 0..n_px { if hole_m[i] >= 128u8 { mask_px += 1 } }
+
+    let out_rgba: Vec<u8> = Vec.filled<u8>(n_px * 4, 0u8)
+    let rc = OcclHost.inpaint_lama(
+        std.bytes.of_str(model_path),
+        img.pixels.view_of(),
+        hole_m.view_of(),
+        img.w.to_i32(),
+        img.h.to_i32(),
+        mut out_rgba,
+    )
+    if rc != 0i32 { fail problem("CoreML LaMa inpaint failed (code $rc)") }
+
+    // If `--repair-alpha` is set, output a drop-in feathered Bloodshot repair RGBA board:
+    // alpha = 255 inside the hole mask, feathered cleanly over `feather` pixels outside, and 0 on offscreen source pixels.
+    if a.repair_alpha {
+        let fr = std.num.clamp<i64>(a.feather.to_i64(), 1i64, 32i64)
+        let wi = w.to_i64()
+        let hi = h.to_i64()
+        let tmp_a: Vec<f32> = Vec.filled<f32>(n_px, 0.0)
+        // Separable box blur (2 passes) on hole_m gives clean smooth feathering in O(w*h*r)
+        for y in 0..hi {
+            for x in 0..wi {
+                let x0 = std.num.max<i64>(0, x - fr)
+                let x1 = std.num.min<i64>(wi - 1, x + fr)
+                let acc = 0.0f32
+                for xx in x0..(x1 + 1) { acc += hole_m[y.to_u64() * w + xx.to_u64()].to_f32() }
+                tmp_a[y.to_u64() * w + x.to_u64()] = acc / (x1 - x0 + 1).to_f32()
+            }
+        }
+        for y in 0..hi {
+            let y0 = std.num.max<i64>(0, y - fr)
+            let y1 = std.num.min<i64>(hi - 1, y + fr)
+            for x in 0..wi {
+                let pidx = y.to_u64() * w + x.to_u64()
+                if img.pixels[pidx * 4 + 3] < 128u8 {
+                    out_rgba[pidx * 4 + 3] = 0u8
+                } else if hole_m[pidx] >= 128u8 {
+                    out_rgba[pidx * 4 + 3] = 255u8
+                } else {
+                    let acc = 0.0f32
+                    for yy in y0..(y1 + 1) { acc += tmp_a[yy.to_u64() * w + x.to_u64()] }
+                    let v = acc / (y1 - y0 + 1).to_f32()
+                    out_rgba[pidx * 4 + 3] = std.f32.clamp(v + 0.5, 0.0, 255.0).to_u8()
+                }
+            }
+        }
+    }
+
+    ensure_parent_dir(a.output)?
+    let png = image.png_encode(image.Image { w: img.w, h: img.h, pixels: move out_rgba }) catch {
+        _ => fail problem("png_encode failed for '${a.output}'")
+    }
+    std.sys.Fs.write(a.output, png) catch {
+        std.sys.IoError { kind, .. } => fail problem("failed writing '${a.output}' ($kind)"),
+    }
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+    InpaintReport { width: img.w, height: img.h, mask_px, elapsed_ms: (ms * 10.0).round() / 10.0, output: a.output.clone() }
 }
 
 test "parse_fg_object_groups handles box, explicit, and auto negatives" {

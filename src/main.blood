@@ -16,6 +16,8 @@ pub enum Tool {
     Inspect(InspectArgs)
     /// Computes native Apple Silicon (CoreML EdgeTAM ANE + Metal GPU edge refiner + SIMD LZ4) per-sign occlusion cache (`.bsoc` v2) with zero Python and zero-byte clear frames.
     Occlude(OccludeArgs)
+    /// Runs native Apple Silicon CoreML Big-LaMa inpainting on a rectified board + binary text mask PNG (zero Python, zero PyTorch).
+    Inpaint(InpaintArgs)
     /// Runs the built-in synthetic sub-pixel conformance test (28 deg tilt, 2 Hz gait bob, 14% flicker, 40% occlusion).
     SelfTest(SelfTestArgs)
     /// Serves bloodshot-track tools over the Model Context Protocol (JSON-RPC on stdin/stdout).
@@ -170,6 +172,28 @@ pub struct OccludeArgs {
     /// Optional clean repair RGBA PNG to embed inside the `.bsoc` v2 file.
     pub repair_png: Option<str> = .None
     /// Output `.bsoc` v2 file path.
+    @cli.Command(short: "o")
+    pub output: str
+    /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct InpaintArgs {
+    /// Path to rectified board PNG (RGB/RGBA).
+    pub image: str
+    /// Path to binary mask PNG (white/bright >= 128 = region to erase & inpaint).
+    pub mask: str
+    /// Path to compiled CoreML Big-LaMa `.mlmodelc` directory (defaults to `$BLOODSHOT_LAMA_MODEL`).
+    pub model: Option<str> = .None
+    /// Optional circular mask dilation radius in pixels (default 4).
+    pub dilate: u64 = 4
+    /// Emit a drop-in feathered Bloodshot repair RGBA PNG (alpha=255 inside mask, smoothly feathered outside).
+    pub repair_alpha: bool = false
+    /// Feather radius in pixels when `--repair-alpha` is enabled (default 8).
+    pub feather: u64 = 8
+    /// Output PNG path.
     @cli.Command(short: "o")
     pub output: str
     /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
@@ -534,6 +558,10 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let rep = run_occlude(a)?
             std.json.encode(rep)
         },
+        .Inpaint(a) => {
+            let rep = run_inpaint(a)?
+            std.json.encode(rep)
+        },
         .SelfTest(_) => {
             let t0 = std.perf.now_ns()
             let (med_sl3, p95_sl3, med_slip, med_ba) = run_synthetic_conformance()?
@@ -628,6 +656,7 @@ priv fn decode_mcp_tool(name: str, args: str) -> Tool fails { Problem } {
         "track_batch" => .TrackBatch(std.json.decode<TrackBatchArgs>(args) catch { _ => fail problem("invalid track_batch arguments") }),
         "inspect" => .Inspect(std.json.decode<InspectArgs>(args) catch { _ => fail problem("invalid inspect arguments") }),
         "occlude" => .Occlude(std.json.decode<OccludeArgs>(args) catch { _ => fail problem("invalid occlude arguments") }),
+        "inpaint" => .Inpaint(std.json.decode<InpaintArgs>(args) catch { _ => fail problem("invalid inpaint arguments") }),
         "self_test" => .SelfTest(std.json.decode<SelfTestArgs>(args) catch { _ => fail problem("invalid self_test arguments") }),
         _ => fail problem("unknown tool '$name'"),
     }

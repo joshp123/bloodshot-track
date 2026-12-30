@@ -10,7 +10,7 @@ Package {
         Dep { name: "lz4", source: .Blood }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["bs_occl_*"]
+        symbols: ["bs_occl_*", "bs_inpaint_*"]
         macos: Link {
             c_sources: ["src/mac/occl_metal.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-O3", "-Wall", "-Wextra"]

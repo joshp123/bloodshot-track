@@ -2040,3 +2040,260 @@ int32_t bs_occl_refine_stream_close(uint64_t ctx_ptr) {
     }
     return 0;
 }
+
+// ============================================================================
+// 4. Native Apple Silicon CoreML Big-LaMa Inpainting (`bloodshot-track inpaint`)
+//    Zero Python, zero PyTorch: runs Apache-2.0 Big-LaMa 1024x1024 .mlmodelc
+//    directly on Apple Silicon GPU/CPU with aspect-preserving edge-replicated
+//    letterboxing so vertical slats, tiles, and fascia gradients stay true!
+// ============================================================================
+
+static MLModel* g_lama_model = nil;
+static NSString* g_lama_path = nil;
+
+int32_t bs_inpaint_lama(
+    const uint8_t* model_ptr, uint64_t model_len,
+    const uint8_t* rgba_in, uint64_t rgba_len,
+    const uint8_t* mask_in, uint64_t mask_len,
+    int32_t w, int32_t h,
+    uint8_t* rgba_out, uint64_t out_len)
+{
+    if (!model_ptr || model_len == 0 || !rgba_in || !mask_in || !rgba_out || w <= 0 || h <= 0) return -1;
+    size_t n_px = (size_t)w * (size_t)h;
+    if (rgba_len < n_px * 4 || mask_len < n_px || out_len < n_px * 4) return -2;
+
+    @autoreleasepool {
+        NSString* mpath = [[NSString alloc] initWithBytes:model_ptr length:(NSUInteger)model_len encoding:NSUTF8StringEncoding];
+        if (!mpath || ![[NSFileManager defaultManager] fileExistsAtPath:mpath]) {
+            fprintf(stderr, "bloodshot-track: missing CoreML LaMa model '%s' (pass --model or set BLOODSHOT_LAMA_MODEL)\n",
+                    mpath ? mpath.UTF8String : "(null)");
+            return -3;
+        }
+        NSError* err = nil;
+        if (!g_lama_model || !g_lama_path || ![g_lama_path isEqualToString:mpath]) {
+            MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
+            // CPU+GPU avoids FP16 ANE overflow on LaMa's Fast Fourier Convolutions while staying ~1s at 1024x1024.
+            cfg.computeUnits = MLComputeUnitsCPUAndGPU;
+            g_lama_model = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:mpath] configuration:cfg error:&err];
+            if (!g_lama_model || err) {
+                fprintf(stderr, "bloodshot-track: failed loading CoreML LaMa model '%s': %s\n",
+                        mpath.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
+                return -4;
+            }
+            g_lama_path = [mpath copy];
+        }
+
+        MLFeatureDescription* imgDesc = g_lama_model.modelDescription.inputDescriptionsByName[@"image"];
+        if (!imgDesc) return -5;
+
+        int32_t S = 800;
+        BOOL isImageIO = (imgDesc.type == MLFeatureTypeImage);
+        if (isImageIO && imgDesc.imageConstraint) {
+            S = (int32_t)imgDesc.imageConstraint.pixelsWide;
+        } else if (imgDesc.multiArrayConstraint && imgDesc.multiArrayConstraint.shape.count >= 4) {
+            S = [imgDesc.multiArrayConstraint.shape[3] intValue];
+        }
+        if (S <= 0 || S > 2048) S = 800;
+        const size_t SS = (size_t)S * (size_t)S;
+
+        float scale = (float)S / (float)(w > h ? w : h);
+        int32_t nw = (int32_t)lroundf((float)w * scale);
+        int32_t nh = (int32_t)lroundf((float)h * scale);
+        if (nw < 1) nw = 1; if (nw > S) nw = S;
+        if (nh < 1) nh = 1; if (nh > S) nh = S;
+        int32_t ox = (S - nw) / 2;
+        int32_t oy = (S - nh) / 2;
+        float inv_scale = 1.0f / scale;
+
+        uint8_t* resRgb8 = (uint8_t*)malloc(SS * 3);
+        if (!resRgb8) return -8;
+
+        if (isImageIO) {
+            CVPixelBufferRef imgPB = NULL, mskPB = NULL;
+            NSDictionary* pbAttrs = @{ (id)kCVPixelBufferCGImageCompatibilityKey: @YES, (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES };
+            if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)S, (size_t)S, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)pbAttrs, &imgPB) != kCVReturnSuccess ||
+                CVPixelBufferCreate(kCFAllocatorDefault, (size_t)S, (size_t)S, kCVPixelFormatType_OneComponent8, (__bridge CFDictionaryRef)pbAttrs, &mskPB) != kCVReturnSuccess) {
+                if (imgPB) CVPixelBufferRelease(imgPB);
+                if (mskPB) CVPixelBufferRelease(mskPB);
+                free(resRgb8);
+                return -5;
+            }
+            CVPixelBufferLockBaseAddress(imgPB, 0);
+            CVPixelBufferLockBaseAddress(mskPB, 0);
+            uint8_t* iBase = (uint8_t*)CVPixelBufferGetBaseAddress(imgPB);
+            size_t iBpr = CVPixelBufferGetBytesPerRow(imgPB);
+            uint8_t* mBase = (uint8_t*)CVPixelBufferGetBaseAddress(mskPB);
+            size_t mBpr = CVPixelBufferGetBytesPerRow(mskPB);
+
+            for (int32_t y = 0; y < S; y++) {
+                float sy = ((float)(y - oy) + 0.5f) * inv_scale - 0.5f;
+                float syc = (sy < 0.0f) ? 0.0f : (sy > (float)(h - 1) ? (float)(h - 1) : sy);
+                int32_t y0 = (int32_t)floorf(syc);
+                int32_t y1 = (y0 + 1 < h) ? (y0 + 1) : (h - 1);
+                float ty = syc - (float)y0;
+                int32_t yn = (int32_t)lroundf(syc);
+                BOOL inY = (y >= oy && y < oy + nh);
+                uint8_t* iRow = iBase + (size_t)y * iBpr;
+                uint8_t* mRow = mBase + (size_t)y * mBpr;
+                for (int32_t x = 0; x < S; x++) {
+                    float sx = ((float)(x - ox) + 0.5f) * inv_scale - 0.5f;
+                    float sxc = (sx < 0.0f) ? 0.0f : (sx > (float)(w - 1) ? (float)(w - 1) : sx);
+                    int32_t x0 = (int32_t)floorf(sxc);
+                    int32_t x1 = (x0 + 1 < w) ? (x0 + 1) : (w - 1);
+                    float tx = sxc - (float)x0;
+                    const uint8_t* p00 = rgba_in + ((size_t)y0 * (size_t)w + (size_t)x0) * 4;
+                    const uint8_t* p10 = rgba_in + ((size_t)y0 * (size_t)w + (size_t)x1) * 4;
+                    const uint8_t* p01 = rgba_in + ((size_t)y1 * (size_t)w + (size_t)x0) * 4;
+                    const uint8_t* p11 = rgba_in + ((size_t)y1 * (size_t)w + (size_t)x1) * 4;
+                    float w00 = (1.0f - tx) * (1.0f - ty), w10 = tx * (1.0f - ty), w01 = (1.0f - tx) * ty, w11 = tx * ty;
+                    iRow[x * 4 + 2] = (uint8_t)lroundf(w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0]);
+                    iRow[x * 4 + 1] = (uint8_t)lroundf(w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1]);
+                    iRow[x * 4 + 0] = (uint8_t)lroundf(w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2]);
+                    iRow[x * 4 + 3] = 255u;
+                    BOOL inX = (x >= ox && x < ox + nw);
+                    if (inX && inY) {
+                        int32_t xn = (int32_t)lroundf(sxc);
+                        uint8_t mv = mask_in[(size_t)yn * (size_t)w + (size_t)xn];
+                        uint8_t av = rgba_in[((size_t)yn * (size_t)w + (size_t)xn) * 4 + 3];
+                        mRow[x] = (mv >= 128u && av >= 128u) ? 255u : 0u;
+                    } else {
+                        mRow[x] = 0u;
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(imgPB, 0);
+            CVPixelBufferUnlockBaseAddress(mskPB, 0);
+
+            id<MLFeatureProvider> outFeat = [g_lama_model predictionFromFeatures:
+                [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
+                    @"image": [MLFeatureValue featureValueWithPixelBuffer:imgPB],
+                    @"mask":  [MLFeatureValue featureValueWithPixelBuffer:mskPB],
+                } error:&err] error:&err];
+            CVPixelBufferRelease(imgPB);
+            CVPixelBufferRelease(mskPB);
+            if (!outFeat || err) {
+                fprintf(stderr, "bloodshot-track: CoreML LaMa image prediction failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown");
+                free(resRgb8);
+                return -6;
+            }
+            MLFeatureValue* outVal = [outFeat featureValueForName:@"output"] ?: [outFeat featureValueForName:@"result"];
+            CVPixelBufferRef outPB = outVal ? outVal.imageBufferValue : NULL;
+            if (!outPB) { free(resRgb8); return -7; }
+            CVPixelBufferLockBaseAddress(outPB, kCVPixelBufferLock_ReadOnly);
+            const uint8_t* oBase = (const uint8_t*)CVPixelBufferGetBaseAddress(outPB);
+            size_t oBpr = CVPixelBufferGetBytesPerRow(outPB);
+            OSType fmt = CVPixelBufferGetPixelFormatType(outPB);
+            BOOL isBgra = (fmt == kCVPixelFormatType_32BGRA);
+            for (int32_t y = 0; y < S; y++) {
+                const uint8_t* oRow = oBase + (size_t)y * oBpr;
+                uint8_t* dRow = resRgb8 + (size_t)y * (size_t)S * 3;
+                for (int32_t x = 0; x < S; x++) {
+                    if (isBgra) {
+                        dRow[x * 3 + 0] = oRow[x * 4 + 2];
+                        dRow[x * 3 + 1] = oRow[x * 4 + 1];
+                        dRow[x * 3 + 2] = oRow[x * 4 + 0];
+                    } else {
+                        // kCVPixelFormatType_32ARGB
+                        dRow[x * 3 + 0] = oRow[x * 4 + 1];
+                        dRow[x * 3 + 1] = oRow[x * 4 + 2];
+                        dRow[x * 3 + 2] = oRow[x * 4 + 3];
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(outPB, kCVPixelBufferLock_ReadOnly);
+        } else {
+            MLMultiArray* imgArr = [[MLMultiArray alloc] initWithShape:@[@1, @3, @(S), @(S)] dataType:MLMultiArrayDataTypeFloat32 error:&err];
+            MLMultiArray* mskArr = [[MLMultiArray alloc] initWithShape:@[@1, @1, @(S), @(S)] dataType:MLMultiArrayDataTypeFloat32 error:&err];
+            if (!imgArr || !mskArr || err) { free(resRgb8); return -5; }
+            float* iPtr = (float*)imgArr.dataPointer;
+            float* mPtr = (float*)mskArr.dataPointer;
+            float* rPlane = iPtr; float* gPlane = iPtr + SS; float* bPlane = iPtr + 2 * SS;
+            for (int32_t y = 0; y < S; y++) {
+                float sy = ((float)(y - oy) + 0.5f) * inv_scale - 0.5f;
+                float syc = (sy < 0.0f) ? 0.0f : (sy > (float)(h - 1) ? (float)(h - 1) : sy);
+                int32_t y0 = (int32_t)floorf(syc), y1 = (y0 + 1 < h) ? (y0 + 1) : (h - 1);
+                float ty = syc - (float)y0;
+                int32_t yn = (int32_t)lroundf(syc);
+                BOOL inY = (y >= oy && y < oy + nh);
+                for (int32_t x = 0; x < S; x++) {
+                    float sx = ((float)(x - ox) + 0.5f) * inv_scale - 0.5f;
+                    float sxc = (sx < 0.0f) ? 0.0f : (sx > (float)(w - 1) ? (float)(w - 1) : sx);
+                    int32_t x0 = (int32_t)floorf(sxc), x1 = (x0 + 1 < w) ? (x0 + 1) : (w - 1);
+                    float tx = sxc - (float)x0;
+                    const uint8_t* p00 = rgba_in + ((size_t)y0 * (size_t)w + (size_t)x0) * 4;
+                    const uint8_t* p10 = rgba_in + ((size_t)y0 * (size_t)w + (size_t)x1) * 4;
+                    const uint8_t* p01 = rgba_in + ((size_t)y1 * (size_t)w + (size_t)x0) * 4;
+                    const uint8_t* p11 = rgba_in + ((size_t)y1 * (size_t)w + (size_t)x1) * 4;
+                    float w00 = (1.0f - tx) * (1.0f - ty), w10 = tx * (1.0f - ty), w01 = (1.0f - tx) * ty, w11 = tx * ty;
+                    size_t d = (size_t)y * (size_t)S + (size_t)x;
+                    rPlane[d] = (w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0]) / 255.0f;
+                    gPlane[d] = (w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1]) / 255.0f;
+                    bPlane[d] = (w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2]) / 255.0f;
+                    BOOL inX = (x >= ox && x < ox + nw);
+                    if (inX && inY) {
+                        int32_t xn = (int32_t)lroundf(sxc);
+                        uint8_t mv = mask_in[(size_t)yn * (size_t)w + (size_t)xn];
+                        uint8_t av = rgba_in[((size_t)yn * (size_t)w + (size_t)xn) * 4 + 3];
+                        mPtr[d] = (mv >= 128u && av >= 128u) ? 1.0f : 0.0f;
+                    } else { mPtr[d] = 0.0f; }
+                }
+            }
+            id<MLFeatureProvider> outFeat = [g_lama_model predictionFromFeatures:
+                [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
+                    @"image": [MLFeatureValue featureValueWithMultiArray:imgArr],
+                    @"mask":  [MLFeatureValue featureValueWithMultiArray:mskArr],
+                } error:&err] error:&err];
+            if (!outFeat || err) { free(resRgb8); return -6; }
+            MLMultiArray* resArr = ([outFeat featureValueForName:@"result"] ?: [outFeat featureValueForName:@"output"]).multiArrayValue;
+            if (!resArr) { free(resRgb8); return -7; }
+            float* resF32 = (float*)malloc(3 * SS * sizeof(float));
+            if (!resF32) { free(resRgb8); return -8; }
+            ml_to_f32(resArr, resF32, 3 * SS);
+            float maxV = 0.0f;
+            for (size_t i = 0; i < 3 * SS; i += 97) { if (resF32[i] > maxV) maxV = resF32[i]; }
+            float outScale = (maxV > 2.0f) ? 1.0f : 255.0f;
+            for (size_t i = 0; i < SS; i++) {
+                float rr = resF32[i] * outScale, gg = resF32[SS + i] * outScale, bb = resF32[2 * SS + i] * outScale;
+                resRgb8[i * 3 + 0] = (uint8_t)lroundf(rr < 0.0f ? 0.0f : (rr > 255.0f ? 255.0f : rr));
+                resRgb8[i * 3 + 1] = (uint8_t)lroundf(gg < 0.0f ? 0.0f : (gg > 255.0f ? 255.0f : gg));
+                resRgb8[i * 3 + 2] = (uint8_t)lroundf(bb < 0.0f ? 0.0f : (bb > 255.0f ? 255.0f : bb));
+            }
+            free(resF32);
+        }
+
+        for (int32_t py = 0; py < h; py++) {
+            float ly = (float)oy + ((float)py + 0.5f) * scale - 0.5f;
+            if (ly < 0.0f) ly = 0.0f; if (ly > (float)(S - 1)) ly = (float)(S - 1);
+            int32_t y0 = (int32_t)floorf(ly);
+            int32_t y1 = (y0 + 1 < S) ? (y0 + 1) : (S - 1);
+            float ty = ly - (float)y0;
+            for (int32_t px = 0; px < w; px++) {
+                float lx = (float)ox + ((float)px + 0.5f) * scale - 0.5f;
+                if (lx < 0.0f) lx = 0.0f; if (lx > (float)(S - 1)) lx = (float)(S - 1);
+                int32_t x0 = (int32_t)floorf(lx);
+                int32_t x1 = (x0 + 1 < S) ? (x0 + 1) : (S - 1);
+                float tx = lx - (float)x0;
+                float w00 = (1.0f - tx) * (1.0f - ty), w10 = tx * (1.0f - ty), w01 = (1.0f - tx) * ty, w11 = tx * ty;
+                const uint8_t* p00 = resRgb8 + ((size_t)y0 * (size_t)S + (size_t)x0) * 3;
+                const uint8_t* p10 = resRgb8 + ((size_t)y0 * (size_t)S + (size_t)x1) * 3;
+                const uint8_t* p01 = resRgb8 + ((size_t)y1 * (size_t)S + (size_t)x0) * 3;
+                const uint8_t* p11 = resRgb8 + ((size_t)y1 * (size_t)S + (size_t)x1) * 3;
+                float rr = w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0];
+                float gg = w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1];
+                float bb = w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2];
+
+                size_t pidx = (size_t)py * (size_t)w + (size_t)px;
+                float ma = (float)mask_in[pidx] / 255.0f;
+                const uint8_t* src = rgba_in + pidx * 4;
+                uint8_t* dst = rgba_out + pidx * 4;
+                dst[0] = (uint8_t)lroundf(src[0] * (1.0f - ma) + rr * ma);
+                dst[1] = (uint8_t)lroundf(src[1] * (1.0f - ma) + gg * ma);
+                dst[2] = (uint8_t)lroundf(src[2] * (1.0f - ma) + bb * ma);
+                dst[3] = src[3];
+            }
+        }
+        free(resRgb8);
+        return 0;
+    }
+}
