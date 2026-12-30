@@ -243,16 +243,44 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         false
     }
 
-    // Compute motion-envelope ROI ONLY over valid active frames (falls back to all valid frames when clear).
-    // Excluding invalid extrapolated head/tail frames avoids wasting 2x EdgeTAM resolution on off-screen drift!
+    // Compute EdgeTAM processing ROI ONLY over valid active frames + all seed frames (default + `@frame` fg seeds).
+    // Clear frames keep full-frame UHD geometry (`uhd_boxes`) so narrowing the active ROI never clips clear frames!
+    let roi_mask: Vec<bool> = Vec.filled<bool>(n_frames, false)
+    if any_active {
+        for i in 0..n_frames {
+            if track_valid[i] && active_mask[i] { roi_mask[i] = true }
+        }
+        if track_valid[seed_i] { roi_mask[seed_i] = true }
+        if a.fg_objects is .Some(fg_spec) && !fg_spec.trim().is_empty() {
+            for raw_g in fg_spec.split(";") {
+                let g = raw_g.trim()
+                if g.starts_with("@") {
+                    let rest = g[1..g.len()]
+                    let colon = for j in 0..rest.len() {
+                        if rest.byte(j) == 58u8 { break j }
+                    } else { 0u64 }
+                    if colon > 0 {
+                        let sf_opt = (try std.text.parse_u64(rest[0..colon])).ok()
+                        if sf_opt is .Some(sf) && sf >= from_f && sf < from_f + n_frames {
+                            roi_mask[sf - from_f] = true
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..n_frames {
+            if track_valid[i] { roi_mask[i] = true }
+        }
+    }
+
     let min_x = src_w.to_f64()
     let min_y = src_h.to_f64()
     let max_x = 0.0
     let max_y = 0.0
     let roi_frames = 0u64
     for i in 0..n_frames {
-        if !track_valid[i] { continue }
-        if any_active && !active_mask[i] { continue }
+        if !roi_mask[i] { continue }
         roi_frames += 1
         let q = quads[i]
         for k in 0..4u64 {
@@ -294,14 +322,35 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
     }
 
     // Precompute per-frame homographies + tight sign tile boxes (metadata only, < 64 KB total).
+    // `uhd_boxes` keeps full-frame geometry for clear frames; `tile_boxes` clips to the active EdgeTAM ROI.
     let h_inv_uhd: Vec<[f32; 9]> = []
     let h_inv_roi: Vec<[f32; 9]> = []
+    let uhd_boxes: Vec<i32> = []
     let tile_boxes: Vec<i32> = []
     let max_tile_px: u64 = 1
     let max_planar_len: u64 = 1
 
     for i in 0..n_frames {
         let q_uhd = quads[i]
+        let umin_x = src_w.to_f64()
+        let umin_y = src_h.to_f64()
+        let umax_x = 0.0
+        let umax_y = 0.0
+        for k in 0..4u64 {
+            if q_uhd.c[k].x < umin_x { umin_x = q_uhd.c[k].x }
+            if q_uhd.c[k].y < umin_y { umin_y = q_uhd.c[k].y }
+            if q_uhd.c[k].x > umax_x { umax_x = q_uhd.c[k].x }
+            if q_uhd.c[k].y > umax_y { umax_y = q_uhd.c[k].y }
+        }
+        let ux0 = std.num.max(0i32, umin_x.floor().to_i32() - 32i32)
+        let uy0 = std.num.max(0i32, umin_y.floor().to_i32() - 32i32)
+        let ux1 = std.num.min(src_w, umax_x.ceil().to_i32() + 32i32)
+        let uy1 = std.num.min(src_h, umax_y.ceil().to_i32() + 32i32)
+        uhd_boxes.push(ux0)
+        uhd_boxes.push(uy0)
+        uhd_boxes.push(std.num.max(0i32, ux1 - ux0))
+        uhd_boxes.push(std.num.max(0i32, uy1 - uy0))
+
         let q_roi = Quad {
             c: [
                 Vec2 { x: q_uhd.c[0].x - rx0.to_f64(), y: q_uhd.c[0].y - ry0.to_f64() },
@@ -345,17 +394,17 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
     if !any_active {
         let comp_frames: Vec<BsocCompressedFrame> = []
         for i in 0..n_frames {
-            let tx0 = tile_boxes[i * 4 + 0]
-            let ty0 = tile_boxes[i * 4 + 1]
-            let tw  = tile_boxes[i * 4 + 2]
-            let th  = tile_boxes[i * 4 + 3]
+            let ux0 = uhd_boxes[i * 4 + 0]
+            let uy0 = uhd_boxes[i * 4 + 1]
+            let uw  = uhd_boxes[i * 4 + 2]
+            let uh  = uhd_boxes[i * 4 + 3]
             comp_frames.push(BsocCompressedFrame {
-                valid: track_valid[i] && tw > 0i32 && th > 0i32
+                valid: track_valid[i] && uw > 0i32 && uh > 0i32
                 h_inv: h_inv_uhd[i]
-                rx: rx0 + tx0
-                ry: ry0 + ty0
-                rw: tw
-                rh: th
+                rx: ux0
+                ry: uy0
+                rw: uw
+                rh: uh
                 comp_payload: []
             })
         }
@@ -555,13 +604,18 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, OcclHost
         } else {
             []
         }
+        let has_matte = !payload.is_empty()
+        let out_rx = if has_matte { rx0 + tx0 } else { uhd_boxes[i * 4 + 0] }
+        let out_ry = if has_matte { ry0 + ty0 } else { uhd_boxes[i * 4 + 1] }
+        let out_rw = if has_matte { tw } else { uhd_boxes[i * 4 + 2] }
+        let out_rh = if has_matte { th } else { uhd_boxes[i * 4 + 3] }
         comp_frames.push(BsocCompressedFrame {
-            valid: track_valid[i] && tw > 0i32 && th > 0i32
+            valid: track_valid[i] && out_rw > 0i32 && out_rh > 0i32
             h_inv: h_inv_uhd[i]
-            rx: rx0 + tx0
-            ry: ry0 + ty0
-            rw: tw
-            rh: th
+            rx: out_rx
+            ry: out_ry
+            rw: out_rw
+            rh: out_rh
             comp_payload: move payload
         })
     }
