@@ -7,6 +7,7 @@ namespace bloodshot_track
 pub struct ObserveRecord {
     pub kind: str = ""
     pub frame: Option<u64> = .None
+    pub second: Option<f64> = .None
     pub box_px: Option<Vec<f64>> = .None
     pub quad_px: Option<Vec<f64>> = .None
     pub surface_id: Option<str> = .None
@@ -15,6 +16,7 @@ pub struct ObserveRecord {
     pub original: Option<str> = .None
     pub translation: Option<str> = .None
     pub style: Option<str> = .None
+    pub has_english: Option<bool> = .None
 }
 
 @derive(Copy)
@@ -181,6 +183,210 @@ pub fn parse_seeds_spec(spec: str) -> Vec<SeedSighting> fails { Problem } {
     out
 }
 
+@derive(std.Json)
+pub struct ShortlistCandidate {
+    pub id: str
+    pub original: str
+    pub translation: str
+    pub subject: str
+    pub peak_frame: u64
+    pub peak_second: f64
+    pub peak_box_px: Vec<f64>
+    pub first_second: f64
+    pub last_second: f64
+    pub dwell_s: f64
+    pub sightings: u64
+    pub area_pct: f64
+    pub char_px: f64
+    pub score: f64
+}
+
+@derive(std.Json)
+pub struct ShortlistReport {
+    pub total_candidates: u64
+    pub returned: u64
+    pub candidates: Vec<ShortlistCandidate>
+}
+
+pub struct ShortlistOptions {
+    pub from_sec: Option<f64> = .None
+    pub to_sec: Option<f64> = .None
+    pub from_frame: Option<u64> = .None
+    pub to_frame: Option<u64> = .None
+    pub width: u64 = 3840
+    pub height: u64 = 2160
+    pub top: u64 = 40
+    pub include_english: bool = false
+    pub include_non_planar: bool = false
+}
+
+priv fn count_visible_chars(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let cnt = 0u64
+    for b in bytes {
+        // Count UTF-8 leading bytes (skip continuation bytes 10xxxxxx) excluding ASCII space/punctuation
+        if (b & 0xC0u8) == 0x80u8 { continue }
+        if b < 0x80u8 {
+            let is_alnum = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            if is_alnum { cnt += 1 }
+        } else {
+            cnt += 1
+        }
+    }
+    std.num.max(1u64, cnt)
+}
+
+priv fn quad_bbox(q: Quad) -> [f64; 4] {
+    let x0 = q.c[0].x.min(q.c[1].x).min(q.c[2].x).min(q.c[3].x)
+    let y0 = q.c[0].y.min(q.c[1].y).min(q.c[2].y).min(q.c[3].y)
+    let x1 = q.c[0].x.max(q.c[1].x).max(q.c[2].x).max(q.c[3].x)
+    let y1 = q.c[0].y.max(q.c[1].y).max(q.c[2].y).max(q.c[3].y)
+    [x0, y0, x1, y1]
+}
+
+/// Ranks planar non-English text observations from `observe.jsonl` purely by geometric screen
+/// prominence (per-character pixel scale, peak area share, dwell time, and centre weight).
+/// Zero editorial taste rules hardcoded; downstream editorial review picks from the top shortlist.
+pub fn shortlist_observe_jsonl(content: str, opts: ShortlistOptions) -> ShortlistReport {
+    let fw = std.num.max(1u64, opts.width).to_f64()
+    let fh = std.num.max(1u64, opts.height).to_f64()
+    let frame_area = fw * fh
+
+    let ids: Vec<str> = []
+    let origs: Vec<str> = []
+    let transs: Vec<str> = []
+    let subjs: Vec<str> = []
+    let peak_frames: Vec<u64> = []
+    let peak_secs: Vec<f64> = []
+    let peak_boxes: Vec<Vec<f64>> = []
+    let peak_areas: Vec<f64> = []
+    let first_secs: Vec<f64> = []
+    let last_secs: Vec<f64> = []
+    let counts: Vec<u64> = []
+
+    let line_no = 0u64
+    for raw_line in content.lines() {
+        line_no += 1
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let rec: ObserveRecord = std.json.decode(line) catch { std.json.Bad { .. } => continue }
+        if !rec.kind.is_empty() && rec.kind != "text" { continue }
+        let Some(frame) = rec.frame else { continue }
+        let sec = rec.second ?? 0.0
+        if opts.from_frame is .Some(f0) && frame < f0 { continue }
+        if opts.to_frame is .Some(f1) && frame > f1 { continue }
+        if opts.from_sec is .Some(s0) && sec < s0 { continue }
+        if opts.to_sec is .Some(s1) && sec > s1 { continue }
+        if !opts.include_english {
+            if rec.has_english is .Some(true) { continue }
+        }
+        if !opts.include_non_planar {
+            if rec.surface is .Some(surf) {
+                if !surf.is_empty() && surf != "plane" { continue }
+            }
+        }
+        let Some((quad, _)) = quad_from_record(rec) else { continue }
+        let bb = quad_bbox(quad)
+        let bw = (bb[2] - bb[0]).max(0.0)
+        let bh = (bb[3] - bb[1]).max(0.0)
+        let area = bw * bh
+        if area < 400.0 { continue }
+
+        let orig = (rec.original ?? "").trim().clone()
+        let trans = (rec.translation ?? "").trim().clone()
+        let subj = (rec.subject ?? "").trim().clone()
+        let id = match rec.surface_id {
+            .Some(sid) => if !sid.trim().is_empty() { sid.trim().clone() } else if !orig.is_empty() { orig.clone() } else { "sign_$line_no" },
+            .None => if !orig.is_empty() { orig.clone() } else { "sign_$line_no" },
+        }
+
+        let found: Option<u64> = .None
+        for gi in 0..ids.len() {
+            if ids[gi] == id {
+                found = .Some(gi)
+                break
+            }
+        }
+        match found {
+            .Some(gi) => {
+                counts[gi] += 1
+                if sec < first_secs[gi] { first_secs[gi] = sec }
+                if sec > last_secs[gi] { last_secs[gi] = sec }
+                if area > peak_areas[gi] {
+                    peak_areas[gi] = area
+                    peak_frames[gi] = frame
+                    peak_secs[gi] = sec
+                    peak_boxes[gi] = [bb[0], bb[1], bb[2], bb[3]]
+                }
+                if origs[gi].is_empty() && !orig.is_empty() { origs[gi] = orig }
+                if transs[gi].is_empty() && !trans.is_empty() { transs[gi] = trans }
+                if subjs[gi].is_empty() && !subj.is_empty() { subjs[gi] = subj }
+            },
+            .None => {
+                ids.push(id)
+                origs.push(orig)
+                transs.push(trans)
+                subjs.push(subj)
+                peak_frames.push(frame)
+                peak_secs.push(sec)
+                peak_boxes.push([bb[0], bb[1], bb[2], bb[3]])
+                peak_areas.push(area)
+                first_secs.push(sec)
+                last_secs.push(sec)
+                counts.push(1u64)
+            },
+        }
+    }
+
+    let cands: Vec<ShortlistCandidate> = []
+    for i in 0..ids.len() {
+        let area_pct = (peak_areas[i] / frame_area) * 100.0
+        let chars = count_visible_chars(origs[i])
+        let char_px = (peak_areas[i] / chars.to_f64()).sqrt()
+        let dwell_s = (last_secs[i] - first_secs[i]).max(0.0)
+        let pb = peak_boxes[i].clone()
+        let cx = 0.5 * (pb[0] + pb[2]) / fw
+        let cy = 0.5 * (pb[1] + pb[3]) / fh
+        let dx = cx - 0.5
+        let dy = cy - 0.48
+        let centre_w = 0.55 + 0.45 * (-2.0 * (dx * dx + dy * dy)).exp()
+        let dwell_w = 1.0 + (1.0 + dwell_s).ln()
+        let score = area_pct.sqrt() * (char_px / 100.0) * dwell_w * centre_w
+        cands.push(ShortlistCandidate {
+            id: ids[i].clone()
+            original: origs[i].clone()
+            translation: transs[i].clone()
+            subject: subjs[i].clone()
+            peak_frame: peak_frames[i]
+            peak_second: (peak_secs[i] * 10.0).round() / 10.0
+            peak_box_px: pb
+            first_second: (first_secs[i] * 10.0).round() / 10.0
+            last_second: (last_secs[i] * 10.0).round() / 10.0
+            dwell_s: (dwell_s * 10.0).round() / 10.0
+            sightings: counts[i]
+            area_pct: (area_pct * 100.0).round() / 100.0
+            char_px: char_px.round()
+            score: (score * 100.0).round() / 100.0
+        })
+    }
+
+    // Sort descending by prominence score (insertion sort on candidate list)
+    for i in 1..cands.len() {
+        let key = cands[i].clone()
+        let j = i
+        while j > 0 && cands[j - 1].score < key.score {
+            cands[j] = cands[j - 1].clone()
+            j -= 1
+        }
+        cands[j] = key
+    }
+    let total = cands.len()
+    let cap = if opts.top == 0 { total } else { std.num.min(total, opts.top) }
+    let out: Vec<ShortlistCandidate> = []
+    for i in 0..cap { out.push(cands[i].clone()) }
+    ShortlistReport { total_candidates: total, returned: out.len(), candidates: out }
+}
+
 test "parse observe.jsonl groups planar multi-seed sightings and skips non-planar" {
     let sample = "{\"kind\":\"text\",\"frame\":200,\"box_px\":[100,200,400,320],\"surface\":\"plane\",\"surface_id\":\"s1\",\"original\":\"A\",\"translation\":\"Alpha\"}\n{\"kind\":\"text\",\"frame\":120,\"quad_px\":[90,190,390,192,388,310,92,308],\"surface\":\"plane\",\"surface_id\":\"s1\"}\n{\"kind\":\"text\",\"frame\":150,\"box_px\":[500,100,700,220],\"surface\":\"curved\",\"surface_id\":\"c1\"}\n{\"kind\":\"speech\",\"start_s\":1.0,\"end_s\":2.0}\n"
     let empty_filter: Vec<str> = []
@@ -191,4 +397,21 @@ test "parse observe.jsonl groups planar multi-seed sightings and skips non-plana
     assert(groups[0].seeds[0].frame == 120)
     assert(groups[0].seeds[1].frame == 200)
     assert((groups[0].seeds[0].quad.c[1].y - 192.0).abs() < 1.0e-6)
+}
+
+test "shortlist_observe_jsonl ranks bold headline signs above dense menus, tiny edge signs, and english" {
+    let sample = """
+{"kind":"text","frame":100,"second":2.0,"box_px":[1200,700,2600,1150],"surface":"plane","surface_id":"hero_sign","original":"招牌拉面","translation":"Signature Ramen","has_english":false}
+{"kind":"text","frame":200,"second":4.0,"box_px":[1100,680,2550,1130],"surface":"plane","surface_id":"hero_sign","original":"招牌拉面","translation":"Signature Ramen","has_english":false}
+{"kind":"text","frame":150,"second":3.0,"box_px":[1200,600,2600,1200],"surface":"plane","surface_id":"dense_menu","original":"招牌牛肉面二十四元红烧排骨面二十八元酸辣粉十八元担担面十六元抄手十五元冰粉八元","translation":"Long Menu","has_english":false}
+{"kind":"text","frame":160,"second":3.2,"box_px":[3200,40,3750,160],"surface":"plane","surface_id":"tiny_ceiling","original":"品质保证","translation":"Quality","has_english":false}
+{"kind":"text","frame":170,"second":3.4,"box_px":[1000,500,2800,1300],"surface":"plane","surface_id":"en_sign","original":"COFFEE","translation":"COFFEE","has_english":true}
+{"kind":"text","frame":180,"second":3.6,"box_px":[1000,500,2800,1300],"surface":"curved","surface_id":"curved_wrap","original":"火锅","translation":"Hotpot","has_english":false}
+"""
+    let rep = shortlist_observe_jsonl(sample, ShortlistOptions { top: 10 })
+    assert(rep.total_candidates == 3)
+    assert(rep.candidates[0].id == "hero_sign")
+    assert(rep.candidates[0].dwell_s >= 1.9)
+    assert(rep.candidates[0].score > rep.candidates[1].score)
+    assert(rep.candidates[2].id == "tiny_ceiling")
 }

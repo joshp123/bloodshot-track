@@ -12,6 +12,8 @@ pub enum Tool {
     TrackPlane(TrackPlaneArgs)
     /// Single-decode batch tracker reading multi-seed planar sightings from `observe.jsonl` into one unified `track-scene/1` JSON plus optional per-anchor Fusion `.setting`, OpenUSD `.usda`, slit-scans, and visual verification sheets.
     TrackBatch(TrackBatchArgs)
+    /// Ranks planar non-English text observations from `observe.jsonl` by geometric screen prominence (character scale, box area, dwell time, and centre weight) so downstream editorial selection picks from the most visible signs first.
+    Shortlist(ShortlistArgs)
     /// Renders a 3x2 visual verification contact sheet JPEG (with colour-coded tracked quad overlays at entry, 25%, ref, worst-jerk, 75%, and exit) plus honest visibility ranges for an existing `track-scene/1` JSON.
     Inspect(InspectArgs)
     /// Computes native Apple Silicon (CoreML EdgeTAM ANE + Metal GPU edge refiner + SIMD LZ4) per-sign occlusion cache (`.bsoc` v2) with zero Python and zero-byte clear frames.
@@ -114,6 +116,34 @@ pub struct TrackBatchArgs {
     pub slit_dir: Option<str> = .None
     /// Optional directory to write per-anchor 3x2 visual verification contact sheet JPEGs.
     pub verify_dir: Option<str> = .None
+    /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
+    pub complaints: Option<str> = .None
+}
+
+@derive(std.Json, cli.Command, ArgumentType)
+@std.Json(deny_unknown_fields)
+pub struct ShortlistArgs {
+    /// Path to source-linked `observe.jsonl`.
+    @cli.Command(positional: true)
+    pub observe: str
+    /// Optional start time in seconds (inclusive).
+    pub from_sec: Option<f64> = .None
+    /// Optional end time in seconds (inclusive).
+    pub to_sec: Option<f64> = .None
+    /// Optional start frame index (inclusive).
+    pub from_frame: Option<u64> = .None
+    /// Optional end frame index (inclusive).
+    pub to_frame: Option<u64> = .None
+    /// Frame width in pixels for area/centre normalization (default 3840).
+    pub width: u64 = 3840
+    /// Frame height in pixels for area/centre normalization (default 2160).
+    pub height: u64 = 2160
+    /// Maximum number of top candidates to return (0 = all, default 40).
+    pub top: u64 = 40
+    /// Include observations already marked `has_english: true`.
+    pub include_english: bool = false
+    /// Include non-planar surfaces (`curved`, `object`, `reflection`, etc.).
+    pub include_non_planar: bool = false
     /// Report a bug, UX friction, or missing feature (omit personal names, places, and dates).
     pub complaints: Option<str> = .None
 }
@@ -501,6 +531,26 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let total_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
             "{\"clip\":${std.json.encode(basename(a.input))},\"frames\":$n_frames,\"anchor_count\":${scene.anchors.len()},\"decode_ms\":${dec_ms.round()},\"pyramid_ms\":${pyr_ms.round()},\"total_ms\":${total_ms.round()},\"anchors\":[${std.text.join(anchor_reports, ",")}]}"
         },
+        .Shortlist(a) => {
+            let obs_bytes = std.sys.Fs.read(a.observe) catch {
+                std.sys.IoError { kind, .. } => fail problem("cannot read ${a.observe} ($kind)"),
+            }
+            let obs_text = std.text.from_utf8(obs_bytes) catch {
+                _ => fail problem("${a.observe} is not valid UTF-8"),
+            }
+            let rep = shortlist_observe_jsonl(obs_text, ShortlistOptions {
+                from_sec: a.from_sec
+                to_sec: a.to_sec
+                from_frame: a.from_frame
+                to_frame: a.to_frame
+                width: a.width
+                height: a.height
+                top: a.top
+                include_english: a.include_english
+                include_non_planar: a.include_non_planar
+            })
+            std.json.encode(rep)
+        },
         .Inspect(a) => {
             ensure_parent_dir(a.output)?
             let raw = std.sys.Fs.read(a.scene) catch {
@@ -654,6 +704,7 @@ priv fn decode_mcp_tool(name: str, args: str) -> Tool fails { Problem } {
         "telemetry" => .Telemetry(std.json.decode<TelemetryArgs>(args) catch { _ => fail problem("invalid telemetry arguments") }),
         "track_plane" => .TrackPlane(std.json.decode<TrackPlaneArgs>(args) catch { _ => fail problem("invalid track_plane arguments") }),
         "track_batch" => .TrackBatch(std.json.decode<TrackBatchArgs>(args) catch { _ => fail problem("invalid track_batch arguments") }),
+        "shortlist" => .Shortlist(std.json.decode<ShortlistArgs>(args) catch { _ => fail problem("invalid shortlist arguments") }),
         "inspect" => .Inspect(std.json.decode<InspectArgs>(args) catch { _ => fail problem("invalid inspect arguments") }),
         "occlude" => .Occlude(std.json.decode<OccludeArgs>(args) catch { _ => fail problem("invalid occlude arguments") }),
         "inpaint" => .Inpaint(std.json.decode<InpaintArgs>(args) catch { _ => fail problem("invalid inpaint arguments") }),
