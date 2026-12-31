@@ -162,7 +162,7 @@ pub fn PlanarTemplate.corners(tmpl: PlanarTemplate, h_norm_to_4k: Mat3) -> Quad 
 pub fn PlanarTemplate.align(tmpl: PlanarTemplate, pyr: GrayPyramid, h_init: Mat3) -> (Mat3, AlignMetrics) {
     let h = h_init
     let last = AlignMetrics { inlier_share: 0.0, ncc: 0.0, mad: 99.0, vis_share: 0.0, ok: false }
-    let max_iters: [u64; 3] = [6, 8, 10]
+    let max_iters: [u64; 3] = [6, 8, 12]
     let order: [u64; 3] = [2, 1, 0]
     for li in 0..3u64 {
         let lvl_idx = order[li]
@@ -213,7 +213,12 @@ pub fn PlanarTemplate.align(tmpl: PlanarTemplate, pyr: GrayPyramid, h_init: Mat3
                 r_norms.push(rn)
             }
             let mad = median_f64(r_norms.view_of())
-            let sigma = (1.4826 * mad).max(0.16)
+            // Keep a generous coarse scale floor so flat matte boards (mostly zero-residual
+            // background around thin high-contrast ink strokes) do not collapse MAD and
+            // Tukey-reject shifted lettering during 24p/large-step coarse alignment; tighten
+            // to 0.16 on fine iterations to preserve sub-pixel occluder rejection.
+            let sigma_floor = if lvl_idx == 2 { 0.85 } else if lvl_idx == 1 { 0.45 } else if it < 2 { 0.30 } else { 0.16 }
+            let sigma = (1.4826 * mad).max(sigma_floor)
             let inv_c = 1.0 / (4.685 * sigma)
 
             let h_mat = [0.0f64; 64]
@@ -301,7 +306,10 @@ pub fn PlanarTemplate.align(tmpl: PlanarTemplate, pyr: GrayPyramid, h_init: Mat3
         if lvl_idx == 0 {
             let vis_share = last_vis.to_f64() / m_cnt.to_f64()
             let inl_share = last_inl.to_f64() / std.num.max(last_vis, 1).to_f64()
-            let ok = inl_share > 0.24 && last_ncc > 0.52 && vis_share > 0.28 && last_inl >= 60
+            // Allow ultra-wide banners to stay locked down to 12% visibility while exiting
+            // the frame edge whenever photometric lock is strong (ncc > 0.68, inliers >= 120).
+            let strong_partial = vis_share > 0.12 && last_ncc > 0.68 && inl_share > 0.35 && last_inl >= 120
+            let ok = (inl_share > 0.24 && last_ncc > 0.52 && vis_share > 0.28 && last_inl >= 60) || strong_partial
             last = AlignMetrics { inlier_share: inl_share, ncc: last_ncc, mad: last_mad, vis_share, ok }
         }
     }
@@ -345,12 +353,31 @@ priv fn propagate_from_seed(
                 let h_rot_p = k_mat.mul(r_cam[prv].transpose()).mul(r_cam[prv2]).mul(ki)
                 let dh = h_rot_p.mul(hp2).inv().mul(h_prev)
                 let dh_log = dh.minus(Mat3.identity())
-                if dh_log.frob_norm() < 0.12 {
-                    h_pred = h_pred.mul(Mat3.identity().plus(dh_log.scaled(0.65)))
+                if dh_log.frob_norm() < 0.30 {
+                    h_pred = h_pred.mul(Mat3.identity().plus(dh_log.scaled(0.80)))
                 }
             }
             h_pred = h_pred.normalize_h()
             let (h_opt, met) = tmpl.align(pyrs[i], h_pred)
+            // Fallback for orbit/tracking shots (walking past a nearby storefront while panning to
+            // keep it centred): pure IMU rotation predicts large screen shift that translation cancels,
+            // throwing `h_pred` into a wrong local minimum. Try image-space prior when rotation prior
+            // misses or has weak NCC (zero overhead when rotation prior already locks cleanly).
+            if !met.ok || met.ncc < 0.72 {
+                let h_img = h_prev
+                if h_prev2 is .Some(hp2) && lost == 0 {
+                    let dh_i = hp2.inv().mul(h_prev)
+                    let dh_il = dh_i.minus(Mat3.identity())
+                    if dh_il.frob_norm() < 0.30 {
+                        h_img = h_prev.mul(Mat3.identity().plus(dh_il.scaled(0.80)))
+                    }
+                }
+                let (h_alt, met_alt) = tmpl.align(pyrs[i], h_img.normalize_h())
+                if (met_alt.ok && !met.ok) || (met_alt.ok && met_alt.ncc > met.ncc + 0.02) {
+                    h_opt = h_alt
+                    met = met_alt
+                }
+            }
             if met.ok {
                 if lost > 0 {
                     let hb = h_opt

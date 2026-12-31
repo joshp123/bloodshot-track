@@ -360,7 +360,7 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
             let pose = solve_6dof_plane_ba(sl3, r_cam.view_of(), k_mat, tel.width, tel.height, fps, ref_i, rs_opt)
             let ba_ms = (std.perf.now_ns() - t_ba0).to_f64() / 1.0e6
 
-            let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), a.from_frame, ref_i, a.slit_out, a.verify_out)?
+            let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), a.from_frame, ref_i, fps, a.slit_out, a.verify_out)?
 
             let scene = build_track_scene(
                 basename(a.input), a.id, tel.width, tel.height,
@@ -464,7 +464,7 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
                     .Some(dir) => .Some("$dir/${g.id}_verify.jpg"),
                     .None => .None,
                 }
-                let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), a.from_frame, ref_i, slit_path, verify_path)?
+                let qc = evaluate_qc(pyrs.view_of(), pose.corners_hybrid.view_of(), sl3.metrics.view_of(), a.from_frame, ref_i, fps, slit_path, verify_path)?
                 let anc = build_plane_anchor(g.id, a.from_frame + ref_i, sl3, pose, g.original, g.translation, g.style)
                 let a_ms = (std.perf.now_ns() - t_a0).to_f64() / 1.0e6
                 anchor_reports.push("{\"id\":${std.json.encode(g.id)},\"seeds\":${g.seeds.len()},\"ok_frames\":${qc.ok_frames},\"ms\":${a_ms.round()},\"qc\":${std.json.encode(qc)}}")
@@ -551,7 +551,7 @@ pub fn Tool.run(tool: Tool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.
                 })
             }
             let ref_i = if anc.ref_frame >= from_f && anc.ref_frame < from_f + n { anc.ref_frame - from_f } else { n / 2 }
-            let qc = evaluate_qc(pyrs.view_of(), quads.view_of(), mets.view_of(), from_f, ref_i, .None, .Some(a.output.clone()))?
+            let qc = evaluate_qc(pyrs.view_of(), quads.view_of(), mets.view_of(), from_f, ref_i, fps, .None, .Some(a.output.clone()))?
             "{\"id\":${std.json.encode(anc.id)},\"verify_sheet\":${std.json.encode(a.output)},\"qc\":${std.json.encode(qc)}}"
         },
         .Occlude(a) => {

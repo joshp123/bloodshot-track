@@ -270,6 +270,7 @@ pub fn evaluate_qc(
     metrics: [AlignMetrics],
     from_frame: u64,
     ref_i: u64,
+    fps: f64,
     slit_jpeg_path: Option<str>,
     verify_jpeg_path: Option<str>,
 ) -> QcSummary needs { std.sys.Fs } fails { Problem } {
@@ -417,11 +418,13 @@ pub fn evaluate_qc(
     if offscreen_frames > 0 {
         hints.push("$offscreen_frames leading/trailing frame(s) sit outside the visible sign span [${from_frame + vis_first}..${from_frame + vis_last}]; trim to visible_span when rendering")
     }
-    if jerk_p95 >= 4.5 {
-        hints.push("jerk_p95_px is elevated (${(jerk_p95 * 100.0).round() / 100.0} px); open the verify sheet around worst_frames")
+    let fps_scale = 50.0 / fps.clamp(12.0, 240.0)
+    let jerk_thresh = 4.5 * fps_scale * fps_scale
+    if jerk_p95 >= jerk_thresh {
+        hints.push("jerk_p95_px is elevated (${(jerk_p95 * 100.0).round() / 100.0} px vs ${(jerk_thresh * 10.0).round() / 10.0} px @ ${fps.round()} fps); open the verify sheet around worst_frames")
     }
 
-    let passed = ok_frames >= 10 && interior_drops * 10 <= std.num.max(vis_len, 1) * 2 && jerk_p95 < 4.5 && step_mad < 8.0
+    let passed = ok_frames >= 10 && interior_drops * 10 <= std.num.max(vis_len, 1) * 2 && jerk_p95 < jerk_thresh && step_mad < 8.0
     QcSummary {
         frame_count: n,
         ok_frames,

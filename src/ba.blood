@@ -291,7 +291,10 @@ pub fn solve_6dof_plane_ba(
     let dw_frames: Vec<Vec3> = [V3_ZERO for _ in 0..n]
 
     let rot_sigma = radians(0.10)
-    let acc_sigma = 0.0025
+    // Scale per-frame translation acceleration prior by (50 / fps)^2 so physical gait smoothness
+    // (m/s^2) stays invariant across 23.976p, 30p, 50p, and 60p footage.
+    let fps_scale = 50.0 / fps.clamp(12.0, 240.0)
+    let acc_sigma = 0.0025 * fps_scale * fps_scale
     let inv_acc2 = 1.0 / (acc_sigma * acc_sigma)
     let inv_rot2 = 1.0 / (rot_sigma * rot_sigma)
     let img_hf = img_h.to_f64()

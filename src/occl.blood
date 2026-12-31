@@ -204,9 +204,12 @@ pub fn run_occlude(a: OccludeArgs) -> OccludeReport needs { std.sys.Fs, std.sys.
                 ]
             })
             let is_extrap = first_meas <= last_meas && (idx < first_meas || idx > last_meas)
+            let far_extrap = first_meas <= last_meas && (idx + 36 < first_meas || idx > last_meas + 36)
             let low_ncc = idx < anc.ncc.len() && anc.ncc[idx] < 0.25
             let interp = idx < anc.status.len() && anc.status[idx] == "interpolated"
-            track_valid.push(!(is_extrap && interp && low_ncc))
+            // Allow up to 36 frames of rigid 6-DoF BA exit/entry extrapolation (where ESM vis_share
+            // drops below 0.28 as a wide sign slides off the frame edge) so signs never pop back on exit.
+            track_valid.push(!(is_extrap && far_extrap && interp && low_ncc))
         }
         // Honour explicit --from-frame / --to-frame sub-window clamp on --scene!
         let sc_end = from_f + quads.len() - 1
